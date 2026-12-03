@@ -305,47 +305,57 @@ class DB:
             "SELECT * FROM cash_ops ORDER BY id DESC LIMIT ?", (limit,)
         ).fetchall()
 
-    def issue(self, tid: int, user_id: int, force: bool = False):
-        """Выдать перевод. force=True — выдать, даже если касса уйдёт в минус (только админ)."""
+    def issue(self, tid: int, user_id: int, from_cash: bool = True):
+        """Выдать перевод.
+        from_cash=True  — выдаёт раздатчик: сумма списывается из кассы (если хватает).
+        from_cash=False — выдаёт НОЗИМ сам: перевод отмечается выданным, касса не меняется."""
         t = self.get_transfer(tid)
         if not t:
             return False, "Перевод не найден."
         if t["status"] != ST_PENDING:
             return False, "Этот перевод уже не в статусе «не выдан»."
-        bal = self.balance()
-        short = []
-        if t["amount_usd"] > bal["USD"] + 1e-9:
-            short.append(f"USD: нужно {t['amount_usd']}, в кассе {bal['USD']}")
-        if t["amount_uzs"] > bal["UZS"] + 1e-9:
-            short.append(f"сум: нужно {t['amount_uzs']}, в кассе {bal['UZS']}")
-        if short and not force:
-            return False, "В кассе не хватает денег.\n" + "\n".join(short)
-        if t["amount_usd"]:
-            self.cash_op("issue", "USD", -t["amount_usd"], user_id, "", tid, commit=False)
-        if t["amount_uzs"]:
-            self.cash_op("issue", "UZS", -t["amount_uzs"], user_id, "", tid, commit=False)
+        if from_cash:
+            bal = self.balance()
+            short = []
+            if t["amount_usd"] > bal["USD"] + 1e-9:
+                short.append(f"USD: нужно {t['amount_usd']:g}, в кассе {bal['USD']:g}")
+            if t["amount_uzs"] > bal["UZS"] + 1e-9:
+                short.append(f"сум: нужно {t['amount_uzs']:g}, в кассе {bal['UZS']:g}")
+            if short:
+                return False, "В кассе не хватает денег.\n" + "\n".join(short)
+            if t["amount_usd"]:
+                self.cash_op("issue", "USD", -t["amount_usd"], user_id, "", tid, commit=False)
+            if t["amount_uzs"]:
+                self.cash_op("issue", "UZS", -t["amount_uzs"], user_id, "", tid, commit=False)
         self.conn.execute(
             "UPDATE transfers SET status=?, issued_at=?, issued_by=? WHERE id=?",
             (ST_ISSUED, iso(now_utc()), user_id, tid),
         )
         self.conn.commit()
-        self.log(user_id, "issue", tid, "Выдан" + (" (касса ушла в минус)" if short else ""))
+        self.log(user_id, "issue", tid, "Выдан из кассы" if from_cash else "Выдан лично (касса не менялась)")
         return True, ""
+
+    def issued_from_cash(self, tid: int) -> bool:
+        r = self.conn.execute(
+            "SELECT COUNT(*) c FROM cash_ops WHERE transfer_id=? AND kind='issue'", (tid,)).fetchone()
+        return r["c"] > 0
 
     def undo_issue(self, tid: int, user_id: int):
         t = self.get_transfer(tid)
         if not t or t["status"] != ST_ISSUED:
             return False
-        if t["amount_usd"]:
-            self.cash_op("reversal", "USD", t["amount_usd"], user_id, "Отмена выдачи", tid, commit=False)
-        if t["amount_uzs"]:
-            self.cash_op("reversal", "UZS", t["amount_uzs"], user_id, "Отмена выдачи", tid, commit=False)
+        # возвращаем в кассу ровно то, что из неё было списано по этому переводу
+        for r in self.conn.execute(
+                "SELECT currency, COALESCE(SUM(amount),0) s FROM cash_ops WHERE transfer_id=? "
+                "AND kind IN ('issue','reversal') GROUP BY currency", (tid,)).fetchall():
+            if r["s"] < -1e-9:
+                self.cash_op("reversal", r["currency"], -r["s"], user_id, "Отмена выдачи", tid, commit=False)
         self.conn.execute(
             "UPDATE transfers SET status=?, issued_at=NULL, issued_by=NULL WHERE id=?",
             (ST_PENDING, tid),
         )
         self.conn.commit()
-        self.log(user_id, "undo_issue", tid, "Выдача отменена, деньги возвращены в кассу")
+        self.log(user_id, "undo_issue", tid, "Выдача отменена")
         return True
 
     def cancel(self, tid: int, user_id: int):

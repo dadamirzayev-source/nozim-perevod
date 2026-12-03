@@ -105,7 +105,8 @@ def card_text(t) -> str:
         f"✍️ Создал: {h(db.user_name(t['creator_id']))}, {local(t['created_at'])}",
     ]
     if t["status"] == ST_ISSUED:
-        lines.append(f"✅ Выдал: {h(db.user_name(t['issued_by']))}, {local(t['issued_at'])}")
+        src = "из кассы" if db.issued_from_cash(t["id"]) else "лично, не из кассы"
+        lines.append(f"✅ Выдал: {h(db.user_name(t['issued_by']))} ({src}), {local(t['issued_at'])}")
     lines.append(f"🧾 Чек: {'есть' if t['check_file_id'] else 'нет'}")
     cc = db.comment_count(t["id"])
     if cc:
@@ -487,43 +488,37 @@ async def cb_issue(c: CallbackQuery):
         return await c.answer("Нет доступа")
     kb = InlineKeyboardMarkup(inline_keyboard=[[ib("✅ Да, выдано", f"issok:{t['id']}"),
                                                 ib("⬅️ Назад", f"tb:{t['id']}")]])
+    note = ("\n\n💰 Сумма спишется из кассы." if u["role"] == ROLE_CASHIER
+            else "\n\nℹ️ Вы выдаёте лично — касса раздатчика не изменится.")
     await c.message.edit_text(
         f"Подтвердите выдачу:\n\n{short(t)}\nПолучатель: {h(t['recipient_name'])}, "
-        f"{h(t['recipient_phone'])}\nКод: <b>{t['code']}</b>", reply_markup=kb)
+        f"{h(t['recipient_phone'])}\nКод: <b>{t['code']}</b>{note}", reply_markup=kb)
     await c.answer()
 
 
-@router.callback_query(F.data.startswith("issok:") | F.data.startswith("issforce:"))
+@router.callback_query(F.data.startswith("issok:"))
 async def cb_issue_ok(c: CallbackQuery):
     u = me(c.from_user.id)
-    force = c.data.startswith("issforce:")
     tid = int(c.data.split(":")[1])
     if not u or u["role"] not in (ROLE_ADMIN, ROLE_CASHIER):
         return await c.answer("Нет доступа")
-    if force and not is_admin(u):
-        return await c.answer("Только для админа", show_alert=True)
-    ok, err = db.issue(tid, u["tg_id"], force=force)
+    from_cash = u["role"] == ROLE_CASHIER   # из кассы списывает только раздатчик
+    ok, err = db.issue(tid, u["tg_id"], from_cash=from_cash)
     t = db.get_transfer(tid)
     if not ok:
         if t and "не хватает" in err:
-            if is_admin(u):
-                kb = InlineKeyboardMarkup(inline_keyboard=[
-                    [ib("⚠️ Выдать всё равно (касса уйдёт в минус)", f"issforce:{tid}")],
-                    [ib("💰 Сначала пополнить кассу", "cash:dep:USD" if t["amount_usd"] else "cash:dep:UZS")],
-                    [ib("⬅️ Назад", f"tb:{tid}")]])
-                await c.message.edit_text(f"⚠️ <b>Перевод №{tid} НЕ выдан.</b>\n{h(err)}", reply_markup=kb)
-            else:
-                await c.message.edit_text(f"⚠️ <b>Перевод №{tid} НЕ выдан.</b>\n{h(err)}\n\nСообщите {h(ADMIN_NAME)}у.",
-                                          reply_markup=InlineKeyboardMarkup(inline_keyboard=[[ib("⬅️ Назад", f"tb:{tid}")]]))
-                await notify([ADMIN_ID], f"⚠️ {h(u['name'])} не может выдать перевод — в кассе не хватает денег.\n"
-                                         f"{short(t)}\n{h(err)}", tid, exclude=u["tg_id"])
+            await c.message.edit_text(
+                f"⚠️ <b>Перевод №{tid} НЕ выдан.</b>\n{h(err)}\n\nПопросите {h(ADMIN_NAME)}а пополнить кассу.",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[ib("⬅️ Назад", f"tb:{tid}")]]))
+            await notify([ADMIN_ID], f"⚠️ {h(u['name'])} не может выдать перевод — в кассе не хватает денег.\n"
+                                     f"{short(t)}\n{h(err)}\nПополните кассу: 💰 Касса → ➕ Пополнить.",
+                         tid, exclude=u["tg_id"])
         return await c.answer(("⚠️ " + err)[:190], show_alert=True)
     await c.message.edit_text(card_text(t), reply_markup=card_kb(t, u))
     bal = db.balance()
-    msg = (f"✅ Выдан {short(t)}\nВыдал: {h(u['name'])}\n"
-           f"Остаток в кассе: <b>{money(bal['USD'], bal['UZS'])}</b>")
-    if force:
-        msg += "\n⚠️ Выдано при нехватке — касса в минусе."
+    msg = f"✅ Выдан {short(t)}\nВыдал: {h(u['name'])}"
+    msg += (f"\nОстаток в кассе: <b>{money(bal['USD'], bal['UZS'])}</b>" if from_cash
+            else "\n(выдан лично, касса не менялась)")
     await notify([ADMIN_ID, t["creator_id"]], msg, tid, exclude=u["tg_id"])
     await journal(msg)
     await c.answer("✅ Выдано", show_alert=True)
@@ -716,7 +711,7 @@ def confirm_kb(action, tid):
 CONFIRM_Q = {
     "cnl": "Отменить перевод №{}? Он уйдёт из списка невыданных.",
     "del": "Удалить перевод №{} навсегда? Это действие не отменить.",
-    "undo": "Отменить выдачу перевода №{}? Сумма вернётся в кассу, перевод снова станет «не выдан».",
+    "undo": "Отменить выдачу перевода №{}? Перевод снова станет «не выдан» (если выдавали из кассы — сумма вернётся в кассу).",
     "rst": "Восстановить перевод №{}?",
 }
 

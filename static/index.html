@@ -312,19 +312,12 @@ async function openT(id) {
       <button class="btn sec" id="rsend" style="margin-top:8px;width:100%">Поставить напоминание</button></div>
     <div class="card"><b>📜 История</b>${t.history.map(a => `<div class="hist">${dt(a.at)} · <b>${esc(a.who)}</b> — ${ACT[a.action]||esc(a.action)}: ${esc(a.details)}</div>`).join("")}</div>`);
 
-  const Q = {issue:"Подтвердить выдачу?", cancel:"Отменить перевод?", undo:"Отменить выдачу? Деньги вернутся в кассу.", restore:"Восстановить перевод?", delete:"Удалить навсегда? Это не отменить.", newcode:"Сгенерировать новый код? Старый перестанет действовать."};
+  const Q = {issue:"Отметить как выданный? Вы выдаёте лично — касса раздатчика не изменится.", cancel:"Отменить перевод?", undo:"Отменить выдачу? Если выдавали из кассы — сумма вернётся в кассу.", restore:"Восстановить перевод?", delete:"Удалить навсегда? Это не отменить.", newcode:"Сгенерировать новый код? Старый перестанет действовать."};
   s.querySelectorAll("[data-a]").forEach(b => b.onclick = async () => {
     const a = b.dataset.a; if (!confirm(Q[a])) return;
     b.disabled = true;
     try {
-      if (a === "issue") {
-        const r = await fetch(`/api/transfers/${t.id}/issue`, {method: "POST", credentials: "same-origin", headers: {"Content-Type": "application/json"}, body: "{}"});
-        const d = await r.json().catch(() => ({}));
-        if (r.status === 400 && /не хватает/.test(d.error || "")) {
-          if (!confirm(d.error + "\n\nВыдать всё равно? Касса уйдёт в минус.")) { b.disabled = false; return; }
-          await api(`/api/transfers/${t.id}/issue`, {json: {force: true}});
-        } else if (!r.ok) { if (r.status === 423) return showPin("unlock"); throw new Error(toast(d.error || "Ошибка", true)); }
-      } else await api(`/api/transfers/${t.id}/${a}`, {json: {}});
+      await api(`/api/transfers/${t.id}/${a}`, {json: {}});
       toast("Готово"); if (a === "delete") { closeSheet(); render(); } else { openT(t.id); render(); } }
     catch (_) { b.disabled = false; }
   });

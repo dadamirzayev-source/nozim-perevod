@@ -53,7 +53,8 @@ class PanelAPI:
             "recipient_name": t["recipient_name"], "recipient_phone": t["recipient_phone"],
             "creator_id": t["creator_id"], "creator": self.db.user_name(t["creator_id"]),
             "created_at": _ts(t["created_at"]), "issued_at": _ts(t["issued_at"]),
-            "issued_by": self.db.user_name(t["issued_by"]) if t["issued_by"] else None,
+            "issued_by": (self.db.user_name(t["issued_by"]) + (" (из кассы)" if self.db.issued_from_cash(t["id"])
+                          else " (лично)")) if t["issued_by"] else None,
             "has_check": bool(t["check_file_id"]), "comments": self.db.comment_count(t["id"]),
         }
 
@@ -104,14 +105,15 @@ class PanelAPI:
               {"journal": f"🆕 Создан {_short(t)} ({h(self.db.user_name(self.actor))}, панель)"}]
         return self.detail(tid), ev
 
-    def issue(self, tid, force=False):
-        ok, err = self.db.issue(int(tid), self.actor, force=bool(force))
+    def issue(self, tid):
+        # из приложения выдаёт НОЗИМ лично — касса раздатчика не меняется
+        ok, err = self.db.issue(int(tid), self.actor, from_cash=False)
         if not ok:
             raise ApiError(err)
         t = self._t(tid)
         bal = self.db.balance()
         msg = (f"✅ Выдан {_short(t)}\nВыдал: {h(self.db.user_name(self.actor))}\n"
-               f"Остаток в кассе: <b>{money(bal['USD'], bal['UZS'])}</b>")
+               f"(выдан лично, касса не менялась)")
         return self.detail(tid), [{"to": [t["creator_id"]], "text": msg, "tid": t["id"]}, {"journal": msg}]
 
     def _simple(self, tid, fn, label, notify_cashiers=True):

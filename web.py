@@ -241,9 +241,7 @@ class Panel:
             body = await req.json() if req.can_read_body else {}
         except Exception:
             body = {}
-        if act == "issue":
-            return await self.run(self.api.issue, tid, body.get("force"))
-        simple = {"cancel": self.api.cancel, "restore": self.api.restore,
+        simple = {"issue": self.api.issue, "cancel": self.api.cancel, "restore": self.api.restore,
                   "undo": self.api.undo, "delete": self.api.delete, "newcode": self.api.new_code}
         if act in simple:
             return await self.run(simple[act], tid)

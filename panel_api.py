@@ -227,29 +227,63 @@ class PanelAPI:
     def cash(self):
         bal = self.db.balance()
         pend = self.db.stats()["pending"]
-        kinds = {"deposit": "Пополнение", "withdraw": "Изъятие", "issue": "Выдача", "reversal": "Возврат"}
+        kinds = {"deposit": "Приход", "withdraw": "Расход", "issue": "Выдача", "reversal": "Возврат"}
+        me = self.db.get_user(self.actor)
+        reqs = []
+        for r in self.db.cash_requests("pending"):
+            reqs.append({"id": r["id"], "kind": r["kind"], "currency": r["currency"], "amount": r["amount"],
+                         "note": r["note"] or "", "at": _ts(r["created_at"]),
+                         "who": self.db.user_name(r["created_by"]),
+                         "can_decide": self.db.can_decide(r, me), "mine": r["created_by"] == self.actor})
         return {
             "usd": bal["USD"], "uzs": bal["UZS"],
             "pending": pend, "rest_usd": bal["USD"] - pend["usd"], "rest_uzs": bal["UZS"] - pend["uzs"],
+            "requests": reqs,
             "history": [{"at": _ts(o["created_at"]), "kind": kinds.get(o["kind"], o["kind"]),
                          "currency": o["currency"], "amount": o["amount"], "transfer_id": o["transfer_id"],
                          "who": self.db.user_name(o["user_id"]), "note": o["note"] or ""}
                         for o in self.db.cash_history(100)],
         }
 
+    def _req_line(self, r):
+        kind = "➕ Приход в кассу" if r["kind"] == "deposit" else "➖ Расход из кассы"
+        amt = f"${num(r['amount'])}" if r["currency"] == "USD" else f"{num(r['amount'])} сум"
+        return (f"{kind} #{r['id']}: <b>{amt}</b>\nЗаписал: {h(self.db.user_name(r['created_by']))}"
+                + (f"\n💬 {h(r['note'])}" if r["note"] else ""))
+
     def cash_op(self, kind, currency, amount, note=""):
+        """НОЗИМ даёт деньги раздатчику (приход) или забирает (расход) — подтверждает раздатчик."""
         if currency not in ("USD", "UZS") or kind not in ("deposit", "withdraw"):
             raise ApiError("Неверная операция")
         v = parse_amount(str(amount))
         if not v:
             raise ApiError("Введите сумму больше нуля")
-        note = str(note or "").strip()
-        (self.db.deposit if kind == "deposit" else self.db.withdraw)(currency, v, self.actor, note)
+        rid = self.db.create_cash_request(kind, currency, v, self.actor, str(note or "").strip())
+        r = self.db.get_cash_request(rid)
+        line = self._req_line(r)
+        return self.cash(), [
+            {"to": self._cashiers(), "cash_req": rid,
+             "text": f"🔔 <b>Нужно ваше подтверждение</b>\n{line}\n\n"
+                     f"Подтвердите, только если сумма верная и деньги действительно получены/переданы."},
+            {"journal": f"📝 {line} — ждёт подтверждения (приложение)"}]
+
+    def cash_decide(self, rid, approve):
+        me = self.db.get_user(self.actor)
+        ok, err = self.db.decide_cash_request(int(rid), me, bool(approve))
+        if not ok:
+            raise ApiError(err)
+        r = self.db.get_cash_request(int(rid))
+        res = "✅ Подтверждено" if approve else "❌ Отклонено"
         bal = self.db.balance()
-        amt = f"${num(v)}" if currency == "USD" else f"{num(v)} сум"
-        sign = "➕ Касса пополнена" if kind == "deposit" else "➖ Из кассы изъято"
-        msg = f"{sign}: {amt} {('· ' + h(note)) if note else ''}\nОстаток: {money(bal['USD'], bal['UZS'])}"
-        return self.cash(), [{"to": self._cashiers(), "text": msg, "tid": None}, {"journal": msg}]
+        tail = f"\nОстаток кассы: <b>{money(bal['USD'], bal['UZS'])}</b>" if approve else ""
+        msg = f"{res}: {h(me['name'])}\n{self._req_line(r)}{tail}"
+        return self.cash(), [{"to": [r["created_by"]], "text": msg, "tid": None}, {"journal": msg}]
+
+    def cash_cancel(self, rid):
+        me = self.db.get_user(self.actor)
+        if not self.db.cancel_cash_request(int(rid), me):
+            raise ApiError("Отозвать нельзя: запись уже обработана")
+        return self.cash(), []
 
     # ---------- отчёт ----------
     def report(self, period="today"):

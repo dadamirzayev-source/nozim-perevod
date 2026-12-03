@@ -396,19 +396,31 @@ async function cash(v) {
   const c = await api("/api/cash");
   $("#hsub").textContent = "Касса";
   v.innerHTML = cashKpis(c) + `<div class="card"><b>Операция</b>
-    <div class="grid2"><div><label>Тип</label><select id="ck"><option value="deposit">➕ Пополнить</option><option value="withdraw">➖ Изъять</option></select></div>
+    <div class="muted small">Сумма попадёт в кассу только после подтверждения раздатчиком.</div>
+    <div class="grid2"><div><label>Тип</label><select id="ck"><option value="deposit">➕ Дать раздатчику</option><option value="withdraw">➖ Забрать из кассы</option></select></div>
     <div><label>Валюта</label><select id="cc"><option value="USD">USD</option><option value="UZS">Сум</option></select></div></div>
     <label>Сумма</label><input id="ca" inputmode="decimal">
-    <label>Примечание</label><input id="cn" placeholder="например: депозит раздатчику">
-    <button class="btn" id="cgo" style="width:100%;margin-top:12px">Провести</button></div>
+    <label>Комментарий</label><input id="cn" placeholder="например: депозит на неделю">
+    <button class="btn" id="cgo" style="width:100%;margin-top:12px">Отправить на подтверждение</button></div>
+    ${c.requests.length ? `<div class="h2">⏳ Ждут подтверждения</div>` + c.requests.map(r => `<div class="card">
+      <div class="row"><b>${r.kind==="deposit"?"➕ Приход":"➖ Расход"} ${r.currency==="USD"?usd(r.amount):uzs(r.amount)}</b><span class="sp"></span><span class="muted small">#${r.id}</span></div>
+      <div class="small muted">Записал: ${esc(r.who)} · ${dt(r.at)}${r.note?` · ${esc(r.note)}`:""}</div>
+      ${r.can_decide?`<div class="btns" style="margin-top:8px"><button class="btn ok" data-rq="confirm" data-id="${r.id}">✅ Подтвердить</button><button class="btn bad" data-rq="reject" data-id="${r.id}">❌ Отклонить</button></div>`
+        : r.mine?`<div class="row" style="margin-top:6px"><span class="small muted">Ждёт подтверждения раздатчика</span><span class="sp"></span><button class="btn ghost" data-rq="cancel" data-id="${r.id}">Отозвать</button></div>`
+        : `<div class="small muted">Ждёт подтверждения</div>`}</div>`).join("") : ""}
     <div class="h2">История кассы</div><div class="card" style="padding:6px 12px"><table>
     ${c.history.map(o => `<tr><td class="small">${dt(o.at)}<br><span class="muted">${esc(o.kind)}${o.transfer_id?` · №${o.transfer_id}`:""} · ${esc(o.who)}${o.note?` · ${esc(o.note)}`:""}</span></td>
       <td class="r num ${o.amount>0?"pos":"neg"}"><b>${o.amount>0?"+":""}${o.currency==="USD"?usd(o.amount):uzs(o.amount)}</b></td></tr>`).join("") || `<tr><td class="empty">Пусто</td></tr>`}</table></div>`;
   $("#cgo").onclick = async () => {
     const kind = $("#ck").value, cur = $("#cc").value, amt = $("#ca").value;
-    if (!confirm(`${kind==="deposit"?"Пополнить":"Изъять"} ${amt} ${cur==="USD"?"USD":"сум"}?`)) return;
-    await api("/api/cash", {json: {kind, currency: cur, amount: amt, note: $("#cn").value}}); toast("Проведено"); render();
+    if (!confirm(`${kind==="deposit"?"Дать раздатчику":"Забрать из кассы"} ${amt} ${cur==="USD"?"USD":"сум"}? Раздатчик должен подтвердить.`)) return;
+    await api("/api/cash", {json: {kind, currency: cur, amount: amt, note: $("#cn").value}}); toast("Отправлено раздатчику на подтверждение"); render();
   };
+  v.querySelectorAll("[data-rq]").forEach(b => b.onclick = async () => {
+    const act = b.dataset.rq, Q = {confirm: "Подтвердить? Сумма верная и деньги получены?", reject: "Отклонить запись?", cancel: "Отозвать запись?"};
+    if (!confirm(Q[act])) return;
+    await api(`/api/cash/requests/${b.dataset.id}/${act}`, {json: {}}); toast("Готово"); render();
+  });
 }
 
 /* ---------- ещё: пользователи, выход ---------- */

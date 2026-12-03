@@ -59,6 +59,10 @@ class Panel:
             try:
                 if "journal" in e:
                     await self.ctx.journal(e["journal"])
+                elif "cash_req" in e:
+                    for uid in set(e["to"]):
+                        if uid != ADMIN_ID:
+                            await self.ctx.send(uid, e["text"], self.ctx.req_kb(e["cash_req"]))
                 else:
                     await self.ctx.notify(e["to"], e["text"], e.get("tid"), exclude=ADMIN_ID)
             except Exception as ex:
@@ -304,6 +308,14 @@ class Panel:
         b = await req.json()
         return await self.run(self.api.cash_op, b.get("kind"), b.get("currency"), b.get("amount"), b.get("note"))
 
+    async def cash_req(self, req):
+        rid, act = req.match_info["id"], req.match_info["action"]
+        if act == "cancel":
+            return await self.run(self.api.cash_cancel, rid)
+        if act in ("confirm", "reject"):
+            return await self.run(self.api.cash_decide, rid, act == "confirm")
+        raise web.HTTPNotFound()
+
     async def report(self, req):
         return _json(self.api.report(req.query.get("period", "today")))
 
@@ -368,6 +380,7 @@ class Panel:
         r.add_post("/api/transfers/{id:\\d+}/{action}", self.action)
         r.add_get("/api/cash", self.cash)
         r.add_post("/api/cash", self.cash_op)
+        r.add_post("/api/cash/requests/{id:\\d+}/{action}", self.cash_req)
         r.add_get("/api/report", self.report)
         r.add_get("/api/users", self.users)
         r.add_post("/api/users", self.user_save)

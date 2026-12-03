@@ -867,14 +867,33 @@ class Cash(StatesGroup):
 def cash_text():
     bal = db.balance()
     pend = db.stats()["pending"]
+    pc = db.pending_cash()
     rest_usd = bal["USD"] - pend["usd"]
     rest_uzs = bal["UZS"] - pend["uzs"]
     warn = ""
     if rest_usd < 0 or rest_uzs < 0:
         warn = "\n⚠️ <b>Денег в кассе не хватит на все невыданные переводы!</b>"
-    return (f"💰 <b>Касса</b>\n\nОстаток: <b>${num(bal['USD'])}</b> | <b>{num(bal['UZS'])} сум</b>\n"
-            f"Не выдано: {pend['n']} шт · {money(pend['usd'], pend['uzs'])}\n"
+    wait = (f"\n⏳ Ждут подтверждения: {pc['n']} шт ({'+' if pc['USD'] >= 0 else ''}${num(pc['USD'])} | "
+            f"{'+' if pc['UZS'] >= 0 else ''}{num(pc['UZS'])} сум) — в остаток ещё не входят") if pc["n"] else ""
+    return (f"💰 <b>Касса раздатчика</b>\n\nОстаток: <b>${num(bal['USD'])}</b> | <b>{num(bal['UZS'])} сум</b>{wait}\n"
+            f"Не выдано переводов: {pend['n']} шт · {money(pend['usd'], pend['uzs'])}\n"
             f"Останется после выдачи всех: ${num(rest_usd)} | {num(rest_uzs)} сум{warn}")
+
+
+def _amt(cur, v):
+    return f"${num(v)}" if cur == "USD" else f"{num(v)} сум"
+
+
+def req_text(r):
+    kind = "➕ Приход в кассу" if r["kind"] == "deposit" else "➖ Расход из кассы"
+    return (f"{kind} #{r['id']}: <b>{_amt(r['currency'], r['amount'])}</b>\n"
+            f"Записал: {h(db.user_name(r['created_by']))}, {local(r['created_at'])}"
+            + (f"\n💬 {h(r['note'])}" if r["note"] else ""))
+
+
+def req_kb(rid):
+    return InlineKeyboardMarkup(inline_keyboard=[[ib("✅ Подтвердить", f"cq:ok:{rid}"),
+                                                  ib("❌ Отклонить", f"cq:no:{rid}")]])
 
 
 async def m_cash(m: Message, state: FSMContext):
@@ -882,12 +901,15 @@ async def m_cash(m: Message, state: FSMContext):
     u = me(m.from_user.id)
     if not u or u["role"] not in (ROLE_ADMIN, ROLE_CASHIER):
         return
-    rows = []
     if is_admin(u):
-        rows += [[ib("➕ Пополнить USD", "cash:dep:USD"), ib("➕ Пополнить сум", "cash:dep:UZS")],
-                 [ib("➖ Изъять USD", "cash:wd:USD"), ib("➖ Изъять сум", "cash:wd:UZS")]]
-    rows.append([ib("📜 История кассы", "cash:hist:-")])
-    await m.answer(cash_text(), reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+        rows = [[ib("➕ Дать раздатчику USD", "cash:dep:USD"), ib("➕ Дать сум", "cash:dep:UZS")],
+                [ib("➖ Забрать USD", "cash:wd:USD"), ib("➖ Забрать сум", "cash:wd:UZS")]]
+    else:
+        rows = [[ib("➕ Внести в кассу USD", "cash:dep:USD"), ib("➕ Внести сум", "cash:dep:UZS")],
+                [ib("➖ Сдать НОЗИМу USD", "cash:wd:USD"), ib("➖ Сдать сум", "cash:wd:UZS")]]
+    rows.append([ib("⏳ Ждут подтверждения", "cash:wait:-"), ib("📜 История", "cash:hist:-")])
+    await m.answer(cash_text() + "\n\nℹ️ Любой приход или расход вступает в силу только после "
+                   "подтверждения второй стороной.", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
 
 @router.callback_query(F.data.startswith("cash:"))
@@ -897,23 +919,37 @@ async def cb_cash(c: CallbackQuery, state: FSMContext):
         return await c.answer()
     _, kind, cur = c.data.split(":")
     if kind == "hist":
-        kinds = {"deposit": "➕ Пополнение", "withdraw": "➖ Изъятие", "issue": "✅ Выдача",
+        kinds = {"deposit": "➕ Приход", "withdraw": "➖ Расход", "issue": "✅ Выдача",
                  "reversal": "↩️ Возврат"}
         ops = db.cash_history(40)
         text = "📜 <b>История кассы</b> (последние 40):\n\n" + ("\n".join(
             f"{local(o['created_at'])} · {kinds.get(o['kind'], o['kind'])} "
             f"{'+' if o['amount'] > 0 else ''}{num(o['amount'])} {'$' if o['currency'] == 'USD' else 'сум'}"
             f"{' · №' + str(o['transfer_id']) if o['transfer_id'] else ''}"
-            f" · {h(db.user_name(o['user_id']))}{' · ' + h(o['note']) if o['note'] else ''}"
+            f"{' · ' + h(o['note']) if o['note'] else ' · ' + h(db.user_name(o['user_id']))}"
             for o in ops) or "пусто")
         await c.message.answer(text[:4000])
         return await c.answer()
-    if not is_admin(u):
-        return await c.answer("Только для админа")
+    if kind == "wait":
+        reqs = db.cash_requests("pending")
+        if not reqs:
+            return await c.answer("Нет записей, ожидающих подтверждения", show_alert=True)
+        for r in reqs[:15]:
+            if db.can_decide(r, u):
+                await c.message.answer(req_text(r) + "\n\n<b>Ждёт вашего подтверждения.</b>", reply_markup=req_kb(r["id"]))
+            elif r["created_by"] == u["tg_id"]:
+                await c.message.answer(req_text(r) + "\n\n⏳ Ждёт подтверждения второй стороны.",
+                                       reply_markup=InlineKeyboardMarkup(inline_keyboard=[[ib("🗑 Отозвать", f"cq:cancel:{r['id']}")]]))
+            else:
+                await c.message.answer(req_text(r) + "\n\n⏳ Ждёт подтверждения.")
+        return await c.answer()
     await state.set_state(Cash.amount)
     await state.update_data(kind=kind, cur=cur)
-    what = "пополнения" if kind == "dep" else "изъятия"
-    await c.message.answer(f"Сумма {what} в {'USD' if cur == 'USD' else 'сумах'}:", reply_markup=input_kb())
+    if is_admin(u):
+        what = "которую вы даёте раздатчику" if kind == "dep" else "которую забираете из кассы"
+    else:
+        what = "которую вносите в кассу" if kind == "dep" else "которую сдаёте НОЗИМу"
+    await c.message.answer(f"Сумма {what}, в {'USD' if cur == 'USD' else 'сумах'}:", reply_markup=input_kb())
     await c.answer()
 
 
@@ -924,8 +960,7 @@ async def cash_amount(m: Message, state: FSMContext):
         return await m.answer("Введите число больше нуля.")
     await state.update_data(amount=v)
     await state.set_state(Cash.note)
-    await m.answer("Примечание (например «депозит от 03.12») или «Пропустить»:",
-                   reply_markup=input_kb(B_SKIP))
+    await m.answer("Комментарий (откуда/за что деньги) или «Пропустить»:", reply_markup=input_kb(B_SKIP))
 
 
 @router.message(Cash.note, F.text)
@@ -934,18 +969,46 @@ async def cash_note(m: Message, state: FSMContext):
     d = await state.get_data()
     await state.clear()
     note = "" if m.text == B_SKIP else m.text.strip()
-    if d["kind"] == "dep":
-        db.deposit(d["cur"], d["amount"], u["tg_id"], note)
-        sign = "➕ Касса пополнена"
-    else:
-        db.withdraw(d["cur"], d["amount"], u["tg_id"], note)
-        sign = "➖ Из кассы изъято"
-    amt = f"${num(d['amount'])}" if d["cur"] == "USD" else f"{num(d['amount'])} сум"
-    await m.answer(f"{sign}: {amt}\n\n" + cash_text(), reply_markup=menu_kb(u))
+    kind = "deposit" if d["kind"] == "dep" else "withdraw"
+    rid = db.create_cash_request(kind, d["cur"], d["amount"], u["tg_id"], note)
+    r = db.get_cash_request(rid)
+    who = "раздатчика" if is_admin(u) else f"{ADMIN_NAME}а"
+    await m.answer(f"📝 Записано. {req_text(r)}\n\n⏳ Ждёт подтверждения {h(who)}. "
+                   f"В кассе сумма появится только после подтверждения.", reply_markup=menu_kb(u))
+    targets = cashier_ids() if is_admin(u) else [ADMIN_ID]
+    for t in targets:
+        if t != u["tg_id"]:
+            await send(t, f"🔔 <b>Нужно ваше подтверждение</b>\n{req_text(r)}\n\n"
+                          f"Подтвердите, только если сумма верная и деньги действительно получены/переданы.",
+                       req_kb(rid))
+    await journal(f"📝 {req_text(r)} — ждёт подтверждения")
+
+
+@router.callback_query(F.data.startswith("cq:"))
+async def cb_cash_req(c: CallbackQuery):
+    u = me(c.from_user.id)
+    _, act, rid = c.data.split(":")
+    rid = int(rid)
+    r = db.get_cash_request(rid)
+    if not u or not r:
+        return await c.answer("Запись не найдена", show_alert=True)
+    if act == "cancel":
+        if not db.cancel_cash_request(rid, u):
+            return await c.answer("Отозвать нельзя: запись уже обработана", show_alert=True)
+        await c.message.edit_text(req_text(r) + "\n\n🗑 Отозвано.")
+        await journal(f"🗑 Отозвано: {req_text(r)}")
+        return await c.answer("Отозвано")
+    ok, err = db.decide_cash_request(rid, u, act == "ok")
+    if not ok:
+        return await c.answer(err, show_alert=True)
+    r = db.get_cash_request(rid)
+    res = "✅ Подтверждено" if act == "ok" else "❌ Отклонено"
     bal = db.balance()
-    msg = f"{sign}: {amt} {('· ' + h(note)) if note else ''}\nОстаток: {money(bal['USD'], bal['UZS'])}"
-    await notify(cashier_ids(), msg)
-    await journal(msg)
+    tail = f"\nОстаток кассы: <b>{money(bal['USD'], bal['UZS'])}</b>" if act == "ok" else ""
+    await c.message.edit_text(f"{req_text(r)}\n\n{res}: {h(u['name'])}{tail}")
+    await send(r["created_by"], f"{res}: {h(u['name'])}\n{req_text(r)}{tail}")
+    await journal(f"{res} ({h(u['name'])}): {req_text(r)}{tail}")
+    await c.answer(res, show_alert=True)
 
 
 # ======================= отчёты =======================

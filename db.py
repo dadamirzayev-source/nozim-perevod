@@ -72,6 +72,19 @@ CREATE TABLE IF NOT EXISTS sessions (
     created_at TEXT NOT NULL,
     expires_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS cash_requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    kind TEXT NOT NULL,            -- deposit (приход в кассу) / withdraw (расход из кассы)
+    currency TEXT NOT NULL,
+    amount REAL NOT NULL,
+    note TEXT,
+    created_by INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',   -- pending / confirmed / rejected / cancelled
+    decided_by INTEGER,
+    decided_at TEXT,
+    decide_note TEXT
+);
 CREATE INDEX IF NOT EXISTS ix_tr_status ON transfers(status);
 CREATE INDEX IF NOT EXISTS ix_tr_creator ON transfers(creator_id);
 """
@@ -341,6 +354,74 @@ class DB:
     def withdraw(self, currency, amount, user_id, note=""):
         self.cash_op("withdraw", currency, -abs(amount), user_id, note)
         self.log(user_id, "withdraw", None, f"-{amount} {currency} {note}")
+
+    # ---------- приход/расход кассы с подтверждением второй стороны ----------
+    # НОЗИМ записал → подтверждает раздатчик; раздатчик записал → подтверждает НОЗИМ.
+    def create_cash_request(self, kind, currency, amount, user_id, note=""):
+        if kind not in ("deposit", "withdraw") or currency not in ("USD", "UZS") or amount <= 0:
+            raise ValueError("Неверная операция кассы")
+        cur = self.conn.execute(
+            "INSERT INTO cash_requests(created_at,kind,currency,amount,note,created_by) VALUES(?,?,?,?,?,?)",
+            (iso(now_utc()), kind, currency, float(amount), note, user_id))
+        self.conn.commit()
+        rid = cur.lastrowid
+        self.log(user_id, "cash_request", None,
+                 f"#{rid} {'приход' if kind == 'deposit' else 'расход'} {amount} {currency} {note}".strip())
+        return rid
+
+    def get_cash_request(self, rid):
+        return self.conn.execute("SELECT * FROM cash_requests WHERE id=?", (rid,)).fetchone()
+
+    def cash_requests(self, status="pending", limit=50):
+        return self.conn.execute("SELECT * FROM cash_requests WHERE status=? ORDER BY id DESC LIMIT ?",
+                                 (status, limit)).fetchall()
+
+    def pending_cash(self) -> dict:
+        res = {"USD": 0.0, "UZS": 0.0, "n": 0}
+        for r in self.cash_requests("pending", 1000):
+            res[r["currency"]] += r["amount"] if r["kind"] == "deposit" else -r["amount"]
+            res["n"] += 1
+        return res
+
+    def can_decide(self, req, user) -> bool:
+        """Подтверждает только ВТОРАЯ сторона."""
+        if not req or not user or req["status"] != "pending" or req["created_by"] == user["tg_id"]:
+            return False
+        creator = self.conn.execute("SELECT role FROM users WHERE tg_id=?", (req["created_by"],)).fetchone()
+        crole = creator["role"] if creator else None
+        if crole == ROLE_ADMIN:
+            return user["role"] == ROLE_CASHIER
+        if crole == ROLE_CASHIER:
+            return user["role"] == ROLE_ADMIN
+        return False
+
+    def decide_cash_request(self, rid, user, approve: bool, note=""):
+        req = self.get_cash_request(rid)
+        if not self.can_decide(req, user):
+            return False, "Подтвердить может только вторая сторона, и только пока запись ожидает."
+        status = "confirmed" if approve else "rejected"
+        self.conn.execute("UPDATE cash_requests SET status=?, decided_by=?, decided_at=?, decide_note=? WHERE id=?",
+                          (status, user["tg_id"], iso(now_utc()), note, rid))
+        if approve:
+            sign = 1 if req["kind"] == "deposit" else -1
+            who = self.user_name(req["created_by"])
+            self.cash_op(req["kind"], req["currency"], sign * req["amount"], req["created_by"],
+                         f"{req['note'] or ''} · записал {who}, подтвердил {user['name']} (#{rid})".strip(" ·"),
+                         commit=False)
+        self.conn.commit()
+        self.log(user["tg_id"], "cash_confirm" if approve else "cash_reject", None,
+                 f"#{rid} {req['amount']} {req['currency']}" + (f" ({note})" if note else ""))
+        return True, ""
+
+    def cancel_cash_request(self, rid, user):
+        req = self.get_cash_request(rid)
+        if not req or req["status"] != "pending" or req["created_by"] != user["tg_id"]:
+            return False
+        self.conn.execute("UPDATE cash_requests SET status='cancelled', decided_by=?, decided_at=? WHERE id=?",
+                          (user["tg_id"], iso(now_utc()), rid))
+        self.conn.commit()
+        self.log(user["tg_id"], "cash_cancel", None, f"#{rid}")
+        return True
 
     def cash_history(self, limit=30):
         return self.conn.execute(

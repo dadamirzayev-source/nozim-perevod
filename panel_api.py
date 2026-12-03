@@ -298,9 +298,54 @@ class PanelAPI:
         for cr in self.db.creators():
             s = self.db.stats(since, cr["tg_id"])
             if cr["active"] or s["created"]["n"] or s["pending"]["n"]:
-                creators.append({"id": cr["tg_id"], "name": cr["name"], "role": ROLE_NAMES[cr["role"]], **s})
+                item = {"id": cr["tg_id"], "name": cr["name"], "role": ROLE_NAMES[cr["role"]], **s}
+                if cr["role"] == ROLE_SENDER:
+                    item["settle"] = self.db.settlement(cr["tg_id"], since)
+                creators.append(item)
+        me = self.db.get_user(self.actor)
+        pays = [{"id": x["id"], "sender": self.db.user_name(x["sender_id"]), "currency": x["currency"],
+                 "amount": x["amount"], "note": x["note"] or "", "at": _ts(x["created_at"]),
+                 "who": self.db.user_name(x["created_by"]), "can_decide": self.db.can_decide_payment(x, me),
+                 "mine": x["created_by"] == self.actor} for x in self.db.payments(None, "pending")]
         return {"period": period, "cash": {k: v for k, v in self.cash().items() if k != "history"},
-                "creators": creators, "total": self.db.stats(since)}
+                "creators": creators, "total": self.db.stats(since), "payments_pending": pays}
+
+    # ---------- расчёты с отправителями ----------
+    def _pay_line(self, x):
+        amt = f"${num(x['amount'])}" if x["currency"] == "USD" else f"{num(x['amount'])} сум"
+        return (f"🤝 {h(self.db.user_name(x['sender_id']))} → {h(self.db.user_name(ADMIN_ID))} #{x['id']}: <b>{amt}</b>"
+                + (f"\n💬 {h(x['note'])}" if x["note"] else ""))
+
+    def payment_create(self, sid, currency, amount, note=""):
+        u = self.db.get_user(int(sid))
+        if not u or u["role"] != ROLE_SENDER:
+            raise ApiError("Отправитель не найден")
+        v = parse_amount(str(amount))
+        if not v or currency not in ("USD", "UZS"):
+            raise ApiError("Введите сумму больше нуля")
+        pid = self.db.create_payment(int(sid), currency, v, self.actor, str(note or "").strip())
+        x = self.db.get_payment(pid)
+        return self.report("all"), [
+            {"to": [int(sid)], "pay_req": pid,
+             "text": f"🔔 <b>Нужно ваше подтверждение</b>\n{self._pay_line(x)}\n\n"
+                     f"Подтвердите, только если деньги действительно переданы и сумма верная."},
+            {"journal": f"📝 {self._pay_line(x)} — ждёт подтверждения (приложение)"}]
+
+    def payment_decide(self, pid, approve):
+        me = self.db.get_user(self.actor)
+        ok, err = self.db.decide_payment(int(pid), me, bool(approve))
+        if not ok:
+            raise ApiError(err)
+        x = self.db.get_payment(int(pid))
+        d = self.db.settlement(x["sender_id"])["debt"]
+        msg = (f"{'✅ Подтверждено' if approve else '❌ Отклонено'}: {h(me['name'])}\n{self._pay_line(x)}\n"
+               f"Долг: ${num(d['USD'])} | {num(d['UZS'])} сум")
+        return self.report("all"), [{"to": [x["created_by"]], "text": msg, "tid": None}, {"journal": msg}]
+
+    def payment_cancel(self, pid):
+        if not self.db.cancel_payment(int(pid), self.db.get_user(self.actor)):
+            raise ApiError("Отозвать нельзя: запись уже обработана")
+        return self.report("all"), []
 
     # ---------- пользователи ----------
     def users(self):

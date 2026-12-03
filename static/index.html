@@ -236,11 +236,36 @@ async function home(v) {
   const P = [["today","Сегодня"],["7","7 дней"],["30","30 дней"],["all","Всё время"]];
   v.innerHTML = cashKpis(r.cash) +
     `<div class="h2">Отчёт</div><div class="chips">${P.map(([k,l]) => `<button class="chip ${S.period===k?"on":""}" data-p="${k}">${l}</button>`).join("")}</div>` +
+    (r.payments_pending.length ? `<div class="h2">🤝 Ждут подтверждения</div>` + r.payments_pending.map(p => `<div class="card">
+      <div class="row"><b>${esc(p.sender)} → вам: ${p.currency==="USD"?usd(p.amount):uzs(p.amount)}</b><span class="sp"></span><span class="muted small">#${p.id}</span></div>
+      <div class="small muted">Записал: ${esc(p.who)} · ${dt(p.at)}${p.note?` · ${esc(p.note)}`:""}</div>
+      ${p.can_decide?`<div class="btns" style="margin-top:8px"><button class="btn ok" data-pay="confirm" data-id="${p.id}">✅ Подтвердить</button><button class="btn bad" data-pay="reject" data-id="${p.id}">❌ Отклонить</button></div>`
+        : p.mine?`<div class="row" style="margin-top:6px"><span class="small muted">Ждёт подтверждения отправителя</span><span class="sp"></span><button class="btn ghost" data-pay="cancel" data-id="${p.id}">Отозвать</button></div>`:""}</div>`).join("") : "") +
     r.creators.map(c => `<div class="card"><div class="row"><b>👤 ${esc(c.name)}</b><span class="sp"></span><span class="muted small">${esc(c.role)}</span></div>${statBlock(c)}
+      ${c.settle ? `<table style="margin-top:6px"><tr><td>Отдал вам (подтв., за период)</td><td class="r num">${usd(c.settle.paid_period.USD)} · ${uzs(c.settle.paid_period.UZS)}</td></tr>
+        <tr><td><b>🤝 Долг перед вами</b></td><td class="r num"><b class="${c.settle.debt.USD>0||c.settle.debt.UZS>0?"neg":""}">${usd(c.settle.debt.USD)} · ${uzs(c.settle.debt.UZS)}</b></td></tr>
+        <tr><td class="small muted">с учётом невыданных</td><td class="r num small muted">${usd(c.settle.debt_with_pending.USD)} · ${uzs(c.settle.debt_with_pending.UZS)}</td></tr></table>
+        <button class="btn sec small" style="margin-top:8px;width:100%" data-got="${c.id}" data-name="${esc(c.name)}">➕ Получил деньги от ${esc(c.name)}</button>` : ""}
       <button class="btn ghost small" onclick="S.creator='${c.id}';S.status='all';go('list')">Переводы →</button></div>`).join("") +
     `<div class="card"><b>Σ Итого</b>${statBlock(r.total)}</div>
      <a class="btn sec" style="display:block;text-align:center;text-decoration:none" href="/api/export.csv">📥 Выгрузить всё в Excel (CSV)</a>`;
   v.querySelectorAll("[data-p]").forEach(b => b.onclick = () => { S.period = b.dataset.p; render(); });
+  v.querySelectorAll("[data-pay]").forEach(b => b.onclick = async () => {
+    const act = b.dataset.pay, Q = {confirm: "Подтвердить? Деньги получены, сумма верная?", reject: "Отклонить запись?", cancel: "Отозвать запись?"};
+    if (!confirm(Q[act])) return;
+    await api(`/api/payments/${b.dataset.id}/${act}`, {json: {}}); toast("Готово"); render();
+  });
+  v.querySelectorAll("[data-got]").forEach(b => b.onclick = () => {
+    const s = sheet(`<div class="row"><b style="font-size:18px">Получил от ${esc(b.dataset.name)}</b><span class="sp"></span><button class="btn ghost" onclick="closeSheet()">✕</button></div>
+      <div class="card"><div class="muted small">Отправитель должен подтвердить эту запись.</div>
+      <div class="grid2"><div><label>Сумма</label><input id="pa" inputmode="decimal"></div><div><label>Валюта</label><select id="pc"><option value="USD">USD</option><option value="UZS">Сум</option></select></div></div>
+      <label>Комментарий</label><input id="pn" placeholder="наличными, картой…">
+      <button class="btn" id="pgo" style="width:100%;margin-top:12px">Отправить на подтверждение</button></div>`);
+    $("#pgo").onclick = async () => {
+      await api("/api/payments", {json: {sender_id: b.dataset.got, currency: $("#pc").value, amount: $("#pa").value, note: $("#pn").value}});
+      closeSheet(); toast("Отправлено отправителю на подтверждение"); render();
+    };
+  });
 }
 
 /* ---------- список ---------- */

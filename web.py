@@ -59,6 +59,9 @@ class Panel:
             try:
                 if "journal" in e:
                     await self.ctx.journal(e["journal"])
+                elif "pay_req" in e:
+                    for uid in set(e["to"]):
+                        await self.ctx.send(uid, e["text"], self.ctx.pay_kb(e["pay_req"]))
                 elif "cash_req" in e:
                     for uid in set(e["to"]):
                         if uid != ADMIN_ID:
@@ -308,6 +311,19 @@ class Panel:
         b = await req.json()
         return await self.run(self.api.cash_op, b.get("kind"), b.get("currency"), b.get("amount"), b.get("note"))
 
+    async def payment_create(self, req):
+        b = await req.json()
+        return await self.run(self.api.payment_create, b.get("sender_id"), b.get("currency"), b.get("amount"),
+                              b.get("note"))
+
+    async def payment_act(self, req):
+        pid, act = req.match_info["id"], req.match_info["action"]
+        if act == "cancel":
+            return await self.run(self.api.payment_cancel, pid)
+        if act in ("confirm", "reject"):
+            return await self.run(self.api.payment_decide, pid, act == "confirm")
+        raise web.HTTPNotFound()
+
     async def cash_req(self, req):
         rid, act = req.match_info["id"], req.match_info["action"]
         if act == "cancel":
@@ -380,6 +396,8 @@ class Panel:
         r.add_post("/api/transfers/{id:\\d+}/{action}", self.action)
         r.add_get("/api/cash", self.cash)
         r.add_post("/api/cash", self.cash_op)
+        r.add_post("/api/payments", self.payment_create)
+        r.add_post("/api/payments/{id:\\d+}/{action}", self.payment_act)
         r.add_post("/api/cash/requests/{id:\\d+}/{action}", self.cash_req)
         r.add_get("/api/report", self.report)
         r.add_get("/api/users", self.users)

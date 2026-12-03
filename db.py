@@ -85,6 +85,18 @@ CREATE TABLE IF NOT EXISTS cash_requests (
     decided_at TEXT,
     decide_note TEXT
 );
+CREATE TABLE IF NOT EXISTS sender_payments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    sender_id INTEGER NOT NULL,     -- какой отправитель отдал деньги НОЗИМу
+    currency TEXT NOT NULL,
+    amount REAL NOT NULL,
+    note TEXT,
+    created_by INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',   -- pending / confirmed / rejected / cancelled
+    decided_by INTEGER,
+    decided_at TEXT
+);
 CREATE INDEX IF NOT EXISTS ix_tr_status ON transfers(status);
 CREATE INDEX IF NOT EXISTS ix_tr_creator ON transfers(creator_id);
 """
@@ -422,6 +434,86 @@ class DB:
         self.conn.commit()
         self.log(user["tg_id"], "cash_cancel", None, f"#{rid}")
         return True
+
+    # ---------- расчёты отправителей с НОЗИМом ----------
+    # Отправитель записал «отдал» → подтверждает НОЗИМ; НОЗИМ записал «получил» → подтверждает отправитель.
+    def create_payment(self, sender_id, currency, amount, user_id, note=""):
+        if currency not in ("USD", "UZS") or amount <= 0:
+            raise ValueError("Неверная сумма")
+        cur = self.conn.execute(
+            "INSERT INTO sender_payments(created_at,sender_id,currency,amount,note,created_by) VALUES(?,?,?,?,?,?)",
+            (iso(now_utc()), sender_id, currency, float(amount), note, user_id))
+        self.conn.commit()
+        self.log(user_id, "payment", None, f"#{cur.lastrowid} {self.user_name(sender_id)} → НОЗИМ {amount} {currency}")
+        return cur.lastrowid
+
+    def get_payment(self, pid):
+        return self.conn.execute("SELECT * FROM sender_payments WHERE id=?", (pid,)).fetchone()
+
+    def payments(self, sender_id=None, status=None, limit=50):
+        q, a = "SELECT * FROM sender_payments WHERE 1=1", []
+        if sender_id:
+            q += " AND sender_id=?"
+            a.append(sender_id)
+        if status:
+            q += " AND status=?"
+            a.append(status)
+        return self.conn.execute(q + " ORDER BY id DESC LIMIT ?", a + [limit]).fetchall()
+
+    def can_decide_payment(self, p, user) -> bool:
+        if not p or not user or p["status"] != "pending" or p["created_by"] == user["tg_id"]:
+            return False
+        if p["created_by"] == p["sender_id"]:          # записал отправитель → подтверждает НОЗИМ
+            return user["role"] == ROLE_ADMIN
+        return user["tg_id"] == p["sender_id"]           # записал НОЗИМ → подтверждает сам отправитель
+
+    def decide_payment(self, pid, user, approve: bool):
+        p = self.get_payment(pid)
+        if not self.can_decide_payment(p, user):
+            return False, "Подтвердить может только вторая сторона, и только пока запись ожидает."
+        self.conn.execute("UPDATE sender_payments SET status=?, decided_by=?, decided_at=? WHERE id=?",
+                          ("confirmed" if approve else "rejected", user["tg_id"], iso(now_utc()), pid))
+        self.conn.commit()
+        self.log(user["tg_id"], "payment_confirm" if approve else "payment_reject", None,
+                 f"#{pid} {p['amount']} {p['currency']}")
+        return True, ""
+
+    def cancel_payment(self, pid, user):
+        p = self.get_payment(pid)
+        if not p or p["status"] != "pending" or p["created_by"] != user["tg_id"]:
+            return False
+        self.conn.execute("UPDATE sender_payments SET status='cancelled', decided_by=?, decided_at=? WHERE id=?",
+                          (user["tg_id"], iso(now_utc()), pid))
+        self.conn.commit()
+        return True
+
+    def settlement(self, sender_id, since_utc=None) -> dict:
+        """Расчёт отправителя с НОЗИМом.
+        Долг = сумма ВЫДАННЫХ переводов отправителя − подтверждённые деньги, отданные НОЗИМу (за всё время)."""
+        st_all = self.stats(None, sender_id)
+        st_per = self.stats(since_utc, sender_id)
+        paid = {"USD": 0.0, "UZS": 0.0}
+        wait = {"USD": 0.0, "UZS": 0.0, "n": 0}
+        for p in self.conn.execute("SELECT * FROM sender_payments WHERE sender_id=? AND status IN ('confirmed','pending')",
+                                   (sender_id,)):
+            if p["status"] == "confirmed":
+                paid[p["currency"]] += p["amount"]
+            else:
+                wait[p["currency"]] += p["amount"]
+                wait["n"] += 1
+        paid_per = {"USD": 0.0, "UZS": 0.0}
+        q = "SELECT currency, SUM(amount) s FROM sender_payments WHERE sender_id=? AND status='confirmed'"
+        a = [sender_id]
+        if since_utc:
+            q += " AND decided_at>=?"
+            a.append(iso(since_utc))
+        for r in self.conn.execute(q + " GROUP BY currency", a):
+            paid_per[r["currency"]] = r["s"] or 0
+        issued_all = st_all["issued"]
+        debt = {"USD": issued_all["usd"] - paid["USD"], "UZS": issued_all["uzs"] - paid["UZS"]}
+        debt_with_pending = {"USD": debt["USD"] + st_all["pending"]["usd"], "UZS": debt["UZS"] + st_all["pending"]["uzs"]}
+        return {"period": st_per, "paid_period": paid_per, "paid_total": paid, "waiting": wait,
+                "issued_total": issued_all, "debt": debt, "debt_with_pending": debt_with_pending}
 
     def cash_history(self, limit=30):
         return self.conn.execute(

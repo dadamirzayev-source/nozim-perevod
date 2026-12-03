@@ -68,17 +68,19 @@ B_SEARCH = "🔎 Поиск"
 B_CASH = "💰 Касса"
 B_REPORT = "📊 Отчёт"
 B_USERS = "👥 Пользователи"
+B_SETTLE = "🤝 Расчёты"
+B_SETTLE_ME = "🤝 Расчёт с НОЗИМом"
 B_CANCEL = "🚫 Отмена"
 B_SKIP = "Пропустить"
-MENU_BUTTONS = {B_NEW, B_PENDING, B_ALL, B_MINE, B_SEARCH, B_CASH, B_REPORT, B_USERS}
+MENU_BUTTONS = {B_NEW, B_PENDING, B_ALL, B_MINE, B_SEARCH, B_CASH, B_REPORT, B_USERS, B_SETTLE, B_SETTLE_ME}
 
 
 def menu_kb(u):
     r = u["role"]
     if r == ROLE_ADMIN:
-        rows = [[B_NEW, B_PENDING], [B_ALL, B_SEARCH], [B_CASH, B_REPORT], [B_USERS]]
+        rows = [[B_NEW, B_PENDING], [B_ALL, B_SEARCH], [B_CASH, B_REPORT], [B_SETTLE, B_USERS]]
     elif r == ROLE_SENDER:
-        rows = [[B_NEW, B_MINE], [B_PENDING, B_SEARCH], [B_REPORT]]
+        rows = [[B_NEW, B_MINE], [B_PENDING, B_SEARCH], [B_REPORT, B_SETTLE_ME]]
     else:
         rows = [[B_PENDING, B_SEARCH], [B_CASH]]
     return ReplyKeyboardMarkup(
@@ -1011,6 +1013,179 @@ async def cb_cash_req(c: CallbackQuery):
     await c.answer(res, show_alert=True)
 
 
+# ======================= расчёты отправителей с НОЗИМом =======================
+class Pay(StatesGroup):
+    amount = State()
+    note = State()
+
+
+def _m2(d):
+    return f"${num(d['USD'])} | {num(d['UZS'])} сум"
+
+
+def settle_short(sid, since=None):
+    st = db.settlement(sid, since)
+    d = st["debt"]
+    s = (f"  Отдал {h(ADMIN_NAME)}у (подтверждено, за период): {_m2(st['paid_period'])}\n"
+         f"  🤝 <b>Долг перед {h(ADMIN_NAME)}ом: {_m2(d)}</b>")
+    if st["waiting"]["n"]:
+        s += f"\n  ⏳ Ждут подтверждения: {_m2(st['waiting'])}"
+    return s
+
+
+def settle_text(sid):
+    st = db.settlement(sid)
+    it, pe = st["issued_total"], db.stats(None, sid)
+    lines = [
+        f"🤝 <b>Расчёт: {h(db.user_name(sid))} ↔ {h(ADMIN_NAME)}</b> (за всё время)\n",
+        f"Создано переводов: {pe['created']['n']} шт · {money(pe['created']['usd'], pe['created']['uzs'])}",
+        f"Выдано получателям: {it['n']} шт · {money(it['usd'], it['uzs'])}",
+        f"Ещё не выдано: {pe['pending']['n']} шт · {money(pe['pending']['usd'], pe['pending']['uzs'])}",
+        f"Отдал {h(ADMIN_NAME)}у (подтверждено): {_m2(st['paid_total'])}",
+    ]
+    if st["waiting"]["n"]:
+        lines.append(f"⏳ Ждут подтверждения: {st['waiting']['n']} шт · {_m2(st['waiting'])}")
+    d, dp = st["debt"], st["debt_with_pending"]
+    lines.append(f"\n<b>Долг перед {h(ADMIN_NAME)}ом (по выданным): {_m2(d)}</b>")
+    lines.append(f"С учётом ещё не выданных: {_m2(dp)}")
+    lines.append("\nℹ️ Минус означает, что отдано больше, чем выдано (переплата).")
+    return "\n".join(lines)
+
+
+def pay_text(p):
+    amt = f"${num(p['amount'])}" if p["currency"] == "USD" else f"{num(p['amount'])} сум"
+    return (f"🤝 {h(db.user_name(p['sender_id']))} → {h(ADMIN_NAME)} #{p['id']}: <b>{amt}</b>\n"
+            f"Записал: {h(db.user_name(p['created_by']))}, {local(p['created_at'])}"
+            + (f"\n💬 {h(p['note'])}" if p["note"] else ""))
+
+
+def settle_kb(sid, u):
+    if is_admin(u):
+        rows = [[ib("➕ Получил от него USD", f"st:pay:{sid}:USD"), ib("➕ Получил сум", f"st:pay:{sid}:UZS")]]
+    else:
+        rows = [[ib(f"➕ Отдал {ADMIN_NAME}у USD", f"st:pay:{sid}:USD"), ib("➕ Отдал сум", f"st:pay:{sid}:UZS")]]
+    rows.append([ib("⏳ Ждут подтверждения", f"st:wait:{sid}"), ib("📜 Платежи", f"st:hist:{sid}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def m_settle(m: Message, state: FSMContext):
+    await state.clear()
+    u = me(m.from_user.id)
+    if not u:
+        return
+    if u["role"] == ROLE_SENDER:
+        return await m.answer(settle_text(u["tg_id"]), reply_markup=settle_kb(u["tg_id"], u))
+    if not is_admin(u):
+        return
+    senders = db.users(ROLE_SENDER, active_only=False)
+    if not senders:
+        return await m.answer("Отправителей пока нет. Добавьте: /add_sender ID Имя")
+    rows = []
+    for s_ in senders:
+        d = db.settlement(s_["tg_id"])["debt"]
+        rows.append([ib(f"{s_['name']} · долг ${num(d['USD'])} | {num(d['UZS'])} сум", f"st:open:{s_['tg_id']}")])
+    await m.answer("🤝 <b>Расчёты с отправителями</b>\nВыберите отправителя:",
+                   reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+def _settle_access(u, sid):
+    return u and (is_admin(u) or (u["role"] == ROLE_SENDER and u["tg_id"] == sid))
+
+
+@router.callback_query(F.data.startswith("st:"))
+async def cb_settle(c: CallbackQuery, state: FSMContext):
+    u = me(c.from_user.id)
+    parts = c.data.split(":")
+    act, sid = parts[1], int(parts[2])
+    if not _settle_access(u, sid):
+        return await c.answer("Нет доступа", show_alert=True)
+    if act == "open":
+        await c.message.answer(settle_text(sid), reply_markup=settle_kb(sid, u))
+    elif act == "pay":
+        await state.set_state(Pay.amount)
+        await state.update_data(sid=sid, cur=parts[3])
+        what = f"полученную от {db.user_name(sid)}" if is_admin(u) else f"отданную {ADMIN_NAME}у"
+        await c.message.answer(f"Сумма, {h(what)}, в {'USD' if parts[3] == 'USD' else 'сумах'}:", reply_markup=input_kb())
+    elif act == "wait":
+        ps = db.payments(sid, "pending")
+        if not ps:
+            return await c.answer("Нет записей, ожидающих подтверждения", show_alert=True)
+        for p in ps[:15]:
+            if db.can_decide_payment(p, u):
+                await c.message.answer(pay_text(p) + "\n\n<b>Ждёт вашего подтверждения.</b>", reply_markup=pay_kb(p["id"]))
+            elif p["created_by"] == u["tg_id"]:
+                await c.message.answer(pay_text(p) + "\n\n⏳ Ждёт подтверждения второй стороны.",
+                                       reply_markup=InlineKeyboardMarkup(inline_keyboard=[[ib("🗑 Отозвать", f"sp:cancel:{p['id']}")]]))
+            else:
+                await c.message.answer(pay_text(p) + "\n\n⏳ Ждёт подтверждения.")
+    elif act == "hist":
+        ps = db.payments(sid, None, 40)
+        icons = {"confirmed": "✅", "pending": "⏳", "rejected": "❌", "cancelled": "🗑"}
+        text = f"📜 <b>Платежи {h(db.user_name(sid))} → {h(ADMIN_NAME)}</b>\n\n" + ("\n".join(
+            f"{icons[p['status']]} {local(p['created_at'])} · "
+            f"{'$' + num(p['amount']) if p['currency'] == 'USD' else num(p['amount']) + ' сум'}"
+            f"{' · ' + h(p['note']) if p['note'] else ''}" for p in ps) or "пусто")
+        await c.message.answer(text[:4000])
+    await c.answer()
+
+
+def pay_kb(pid):
+    return InlineKeyboardMarkup(inline_keyboard=[[ib("✅ Подтвердить", f"sp:ok:{pid}"), ib("❌ Отклонить", f"sp:no:{pid}")]])
+
+
+@router.message(Pay.amount, F.text)
+async def pay_amount(m: Message, state: FSMContext):
+    v = parse_amount(m.text)
+    if not v:
+        return await m.answer("Введите число больше нуля.")
+    await state.update_data(amount=v)
+    await state.set_state(Pay.note)
+    await m.answer("Комментарий (наличными, картой, за какие переводы) или «Пропустить»:", reply_markup=input_kb(B_SKIP))
+
+
+@router.message(Pay.note, F.text)
+async def pay_note(m: Message, state: FSMContext):
+    u = me(m.from_user.id)
+    d = await state.get_data()
+    await state.clear()
+    if not _settle_access(u, d["sid"]):
+        return
+    note = "" if m.text == B_SKIP else m.text.strip()
+    pid = db.create_payment(d["sid"], d["cur"], d["amount"], u["tg_id"], note)
+    p = db.get_payment(pid)
+    other = d["sid"] if is_admin(u) else ADMIN_ID
+    await m.answer(f"📝 Записано.\n{pay_text(p)}\n\n⏳ Ждёт подтверждения: {h(db.user_name(other))}. "
+                   f"В расчёте сумма учтётся только после подтверждения.", reply_markup=menu_kb(u))
+    await send(other, f"🔔 <b>Нужно ваше подтверждение</b>\n{pay_text(p)}\n\n"
+                      f"Подтвердите, только если деньги действительно переданы и сумма верная.", pay_kb(pid))
+    await journal(f"📝 {pay_text(p)} — ждёт подтверждения")
+
+
+@router.callback_query(F.data.startswith("sp:"))
+async def cb_pay_decide(c: CallbackQuery):
+    u = me(c.from_user.id)
+    _, act, pid = c.data.split(":")
+    pid = int(pid)
+    p = db.get_payment(pid)
+    if not u or not p:
+        return await c.answer("Запись не найдена", show_alert=True)
+    if act == "cancel":
+        if not db.cancel_payment(pid, u):
+            return await c.answer("Отозвать нельзя: запись уже обработана", show_alert=True)
+        await c.message.edit_text(pay_text(p) + "\n\n🗑 Отозвано.")
+        return await c.answer("Отозвано")
+    ok, err = db.decide_payment(pid, u, act == "ok")
+    if not ok:
+        return await c.answer(err, show_alert=True)
+    res = "✅ Подтверждено" if act == "ok" else "❌ Отклонено"
+    d = db.settlement(p["sender_id"])["debt"]
+    tail = f"\nДолг {h(db.user_name(p['sender_id']))} перед {h(ADMIN_NAME)}ом: <b>{_m2(d)}</b>"
+    await c.message.edit_text(f"{pay_text(p)}\n\n{res}: {h(u['name'])}{tail}")
+    await send(p["created_by"], f"{res}: {h(u['name'])}\n{pay_text(p)}{tail}")
+    await journal(f"{res} ({h(u['name'])}): {pay_text(p)}{tail}")
+    await c.answer(res, show_alert=True)
+
+
 # ======================= отчёты =======================
 PERIODS = {"today": "Сегодня", "7": "7 дней", "30": "30 дней", "all": "Всё время"}
 
@@ -1037,12 +1212,15 @@ def report_text(u, p):
     since = period_start(p)
     head = f"📊 <b>Отчёт: {PERIODS[p]}</b>\n\n"
     if not is_admin(u):
-        return head + block(h(u["name"]), db.stats(since, u["tg_id"]))
+        return head + block(h(u["name"]), db.stats(since, u["tg_id"])) + "\n\n" + settle_short(u["tg_id"], since)
     parts = [head + cash_text(), "━━━ По создателям ━━━"]
     for cr in db.creators():
         s = db.stats(since, cr["tg_id"])
         if cr["active"] or s["created"]["n"] or s["pending"]["n"]:
-            parts.append(block("👤 " + h(cr["name"]), s))
+            txt = block("👤 " + h(cr["name"]), s)
+            if cr["role"] == ROLE_SENDER:
+                txt += "\n" + settle_short(cr["tg_id"], since)
+            parts.append(txt)
     parts.append("━━━━━━━━━━━━")
     parts.append(block("Σ Итого", db.stats(since)))
     return "\n\n".join(parts)
@@ -1156,6 +1334,7 @@ async def fallback(m: Message, state: FSMContext):
 MENU_FUNCS.update({
     B_NEW: new_transfer, B_PENDING: m_pending, B_ALL: m_all, B_MINE: m_mine,
     B_SEARCH: m_search, B_CASH: m_cash, B_REPORT: m_report, B_USERS: m_users,
+    B_SETTLE: m_settle, B_SETTLE_ME: m_settle,
 })
 
 

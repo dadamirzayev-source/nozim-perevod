@@ -1025,9 +1025,8 @@ def _m2(d):
 
 def settle_short(sid, since=None):
     st = db.settlement(sid, since)
-    d = st["debt"]
     s = (f"  Отдал {h(ADMIN_NAME)}у (подтверждено, за период): {_m2(st['paid_period'])}\n"
-         f"  🤝 <b>Долг перед {h(ADMIN_NAME)}ом: {_m2(d)}</b>")
+         f"  🤝 <b>Долг перед {h(ADMIN_NAME)}ом (за всё время): {_m2(st['debt'])}</b>")
     if st["waiting"]["n"]:
         s += f"\n  ⏳ Ждут подтверждения: {_m2(st['waiting'])}"
     return s
@@ -1035,20 +1034,17 @@ def settle_short(sid, since=None):
 
 def settle_text(sid):
     st = db.settlement(sid)
-    it, pe = st["issued_total"], db.stats(None, sid)
+    ct = st["created_total"]
     lines = [
         f"🤝 <b>Расчёт: {h(db.user_name(sid))} ↔ {h(ADMIN_NAME)}</b> (за всё время)\n",
-        f"Создано переводов: {pe['created']['n']} шт · {money(pe['created']['usd'], pe['created']['uzs'])}",
-        f"Выдано получателям: {it['n']} шт · {money(it['usd'], it['uzs'])}",
-        f"Ещё не выдано: {pe['pending']['n']} шт · {money(pe['pending']['usd'], pe['pending']['uzs'])}",
-        f"Отдал {h(ADMIN_NAME)}у (подтверждено): {_m2(st['paid_total'])}",
+        f"Создал переводов: {ct['n']} шт · <b>{money(ct['usd'], ct['uzs'])}</b>",
+        f"Отдал {h(ADMIN_NAME)}у (подтверждено): <b>{_m2(st['paid_total'])}</b>",
     ]
     if st["waiting"]["n"]:
-        lines.append(f"⏳ Ждут подтверждения: {st['waiting']['n']} шт · {_m2(st['waiting'])}")
-    d, dp = st["debt"], st["debt_with_pending"]
-    lines.append(f"\n<b>Долг перед {h(ADMIN_NAME)}ом (по выданным): {_m2(d)}</b>")
-    lines.append(f"С учётом ещё не выданных: {_m2(dp)}")
-    lines.append("\nℹ️ Минус означает, что отдано больше, чем выдано (переплата).")
+        lines.append(f"⏳ Ждут подтверждения {h(ADMIN_NAME)}а: {st['waiting']['n']} шт · {_m2(st['waiting'])}")
+    lines.append(f"\n<b>Долг перед {h(ADMIN_NAME)}ом: {_m2(st['debt'])}</b>")
+    lines.append("ℹ️ Долг = созданные переводы − подтверждённые деньги. Отменённые переводы не считаются. "
+                 "Минус — переплата.")
     return "\n".join(lines)
 
 
@@ -1060,10 +1056,9 @@ def pay_text(p):
 
 
 def settle_kb(sid, u):
-    if is_admin(u):
-        rows = [[ib("➕ Получил от него USD", f"st:pay:{sid}:USD"), ib("➕ Получил сум", f"st:pay:{sid}:UZS")]]
-    else:
-        rows = [[ib(f"➕ Отдал {ADMIN_NAME}у USD", f"st:pay:{sid}:USD"), ib("➕ Отдал сум", f"st:pay:{sid}:UZS")]]
+    rows = []
+    if not is_admin(u):
+        rows.append([ib(f"➕ Отдал {ADMIN_NAME}у USD", f"st:pay:{sid}:USD"), ib("➕ Отдал сум", f"st:pay:{sid}:UZS")])
     rows.append([ib("⏳ Ждут подтверждения", f"st:wait:{sid}"), ib("📜 Платежи", f"st:hist:{sid}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -1102,9 +1097,11 @@ async def cb_settle(c: CallbackQuery, state: FSMContext):
     if act == "open":
         await c.message.answer(settle_text(sid), reply_markup=settle_kb(sid, u))
     elif act == "pay":
+        if is_admin(u):
+            return await c.answer("Записывает отправитель, вы подтверждаете", show_alert=True)
         await state.set_state(Pay.amount)
         await state.update_data(sid=sid, cur=parts[3])
-        what = f"полученную от {db.user_name(sid)}" if is_admin(u) else f"отданную {ADMIN_NAME}у"
+        what = f"отданную {ADMIN_NAME}у"
         await c.message.answer(f"Сумма, {h(what)}, в {'USD' if parts[3] == 'USD' else 'сумах'}:", reply_markup=input_kb())
     elif act == "wait":
         ps = db.payments(sid, "pending")
@@ -1148,12 +1145,12 @@ async def pay_note(m: Message, state: FSMContext):
     u = me(m.from_user.id)
     d = await state.get_data()
     await state.clear()
-    if not _settle_access(u, d["sid"]):
+    if not u or u["role"] != ROLE_SENDER or u["tg_id"] != d["sid"]:
         return
     note = "" if m.text == B_SKIP else m.text.strip()
     pid = db.create_payment(d["sid"], d["cur"], d["amount"], u["tg_id"], note)
     p = db.get_payment(pid)
-    other = d["sid"] if is_admin(u) else ADMIN_ID
+    other = ADMIN_ID
     await m.answer(f"📝 Записано.\n{pay_text(p)}\n\n⏳ Ждёт подтверждения: {h(db.user_name(other))}. "
                    f"В расчёте сумма учтётся только после подтверждения.", reply_markup=menu_kb(u))
     await send(other, f"🔔 <b>Нужно ваше подтверждение</b>\n{pay_text(p)}\n\n"

@@ -316,21 +316,6 @@ class PanelAPI:
         return (f"🤝 {h(self.db.user_name(x['sender_id']))} → {h(self.db.user_name(ADMIN_ID))} #{x['id']}: <b>{amt}</b>"
                 + (f"\n💬 {h(x['note'])}" if x["note"] else ""))
 
-    def payment_create(self, sid, currency, amount, note=""):
-        u = self.db.get_user(int(sid))
-        if not u or u["role"] != ROLE_SENDER:
-            raise ApiError("Отправитель не найден")
-        v = parse_amount(str(amount))
-        if not v or currency not in ("USD", "UZS"):
-            raise ApiError("Введите сумму больше нуля")
-        pid = self.db.create_payment(int(sid), currency, v, self.actor, str(note or "").strip())
-        x = self.db.get_payment(pid)
-        return self.report("all"), [
-            {"to": [int(sid)], "pay_req": pid,
-             "text": f"🔔 <b>Нужно ваше подтверждение</b>\n{self._pay_line(x)}\n\n"
-                     f"Подтвердите, только если деньги действительно переданы и сумма верная."},
-            {"journal": f"📝 {self._pay_line(x)} — ждёт подтверждения (приложение)"}]
-
     def payment_decide(self, pid, approve):
         me = self.db.get_user(self.actor)
         ok, err = self.db.decide_payment(int(pid), me, bool(approve))

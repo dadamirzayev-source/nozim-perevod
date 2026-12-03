@@ -139,7 +139,8 @@ class DB:
             except sqlite3.OperationalError:
                 pass
         for col in ("pin_hash TEXT", "unlocked_until TEXT", "pin_fails INTEGER NOT NULL DEFAULT 0",
-                    "device TEXT", "approved INTEGER NOT NULL DEFAULT 1", "ip TEXT"):
+                    "device TEXT", "approved INTEGER NOT NULL DEFAULT 1", "ip TEXT",
+                    "bio_cred_id TEXT", "bio_pubkey TEXT", "bio_counter INTEGER NOT NULL DEFAULT 0"):
             try:
                 self.conn.execute(f"ALTER TABLE sessions ADD COLUMN {col}")
             except sqlite3.OperationalError:
@@ -743,6 +744,33 @@ class DB:
         self.conn.execute("UPDATE sessions SET unlocked_until=? WHERE token=?",
                           (iso(now_utc() + timedelta(minutes=unlock_minutes)), token))
         self.conn.commit()
+
+    # ---------- отпечаток пальца (WebAuthn) ----------
+    def set_bio(self, token, cred_id, pubkey, counter):
+        self.conn.execute("UPDATE sessions SET bio_cred_id=?, bio_pubkey=?, bio_counter=? WHERE token=?",
+                          (cred_id, pubkey, counter, token))
+        self.conn.commit()
+
+    def clear_bio(self, token):
+        self.conn.execute("UPDATE sessions SET bio_cred_id=NULL, bio_pubkey=NULL, bio_counter=0 WHERE token=?", (token,))
+        self.conn.commit()
+
+    def bio_ok(self, token, counter, unlock_minutes=5):
+        self.conn.execute("UPDATE sessions SET bio_counter=?, pin_fails=0, unlocked_until=? WHERE token=?",
+                          (counter, iso(now_utc() + timedelta(minutes=unlock_minutes)), token))
+        self.conn.commit()
+
+    def bio_fail(self, token, max_fails=5) -> int:
+        r = self.session(token)
+        if not r:
+            return 0
+        fails = r["pin_fails"] + 1
+        if fails >= max_fails:
+            self.drop_session(token)
+            return 0
+        self.conn.execute("UPDATE sessions SET pin_fails=? WHERE token=?", (fails, token))
+        self.conn.commit()
+        return max_fails - fails
 
     def lock(self, token):
         self.conn.execute("UPDATE sessions SET unlocked_until=NULL WHERE token=?", (token,))

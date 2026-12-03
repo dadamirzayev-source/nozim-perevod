@@ -184,11 +184,43 @@ async function render() {
 async function boot() {
   let st;
   try { st = await api("/api/session"); } catch (_) { return; }
+  BIO = !!st.bio;
   if (!st.approved) return showWaiting();
   if (!st.pin_set) return showPin("setup");
   if (!st.unlocked) return showPin("unlock");
   try { META = await api("/api/meta"); } catch (_) { return; }
   shell(); render();
+}
+
+/* ---------- отпечаток пальца / Face ID (WebAuthn) ---------- */
+let BIO = false;
+const u8 = s => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4)), c => c.charCodeAt(0));
+const b64u = buf => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+async function bioAvailable() {
+  try { return !!(window.PublicKeyCredential && await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()); }
+  catch (_) { return false; }
+}
+async function enableBio() {
+  const o = await api("/api/bio/register/options", {json: {}});
+  const cred = await navigator.credentials.create({publicKey: {...o, challenge: u8(o.challenge), user: {...o.user, id: u8(o.user.id)}}});
+  await api("/api/bio/register", {json: {clientDataJSON: b64u(cred.response.clientDataJSON), attestationObject: b64u(cred.response.attestationObject)}});
+  BIO = true; toast("Вход по отпечатку включён");
+}
+async function bioUnlock() {
+  const r0 = await fetch("/api/bio/options", {method: "POST", credentials: "same-origin"});
+  if (!r0.ok) return false;
+  const o = await r0.json();
+  let a;
+  try {
+    a = await navigator.credentials.get({publicKey: {challenge: u8(o.challenge), rpId: o.rpId, userVerification: o.userVerification,
+      timeout: o.timeout, allowCredentials: o.allowCredentials.map(c => ({type: c.type, id: u8(c.id)}))}});
+  } catch (_) { return false; }   // пользователь отменил — остаётся PIN
+  const r = await fetch("/api/bio/unlock", {method: "POST", credentials: "same-origin", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({id: a.id, clientDataJSON: b64u(a.response.clientDataJSON), authenticatorData: b64u(a.response.authenticatorData), signature: b64u(a.response.signature)})});
+  const d = await r.json().catch(() => ({}));
+  if (r.status === 401) { showLogin(d.error); return null; }
+  if (!r.ok) { toast(d.error || "Отпечаток не принят", true); return false; }
+  return true;
 }
 
 /* ---------- PIN ---------- */
@@ -201,6 +233,7 @@ function showPin(mode) {
     <h2 id="pt"></h2><div class="dots" id="pd"></div><div class="msg" id="pm"></div>
     <div class="pad">${[1,2,3,4,5,6,7,8,9].map(d => `<button data-d="${d}">${d}</button>`).join("")}
       <button class="t" data-x="del">⌫</button><button data-d="0">0</button><button class="t" data-x="ok">OK</button></div>
+    ${mode === "unlock" && BIO ? `<button class="btn" id="pbio" style="background:var(--gold);color:var(--brand);margin-top:6px">👆 Войти по отпечатку</button>` : ""}
     <button class="link" id="pout">Выйти и войти по паролю</button></div>`;
   const draw = () => { $("#pt").textContent = titles[mode]; $("#pd").innerHTML = Array.from({length: Math.max(4, v.length)}, (_, i) => `<i class="${i < v.length ? "f" : ""}"></i>`).join(""); };
   const msg = t => { $("#pm").textContent = t || ""; };
@@ -212,6 +245,9 @@ function showPin(mode) {
       if (mode === "confirm") {
         if (v !== first) { v = ""; first = ""; mode = "setup"; draw(); return msg("PIN не совпал, попробуйте ещё раз"); }
         await api("/api/pin/set", {json: {pin: v}}); toast("PIN-код сохранён");
+        if (!BIO && await bioAvailable() && confirm("Включить вход по отпечатку пальца / Face ID? PIN останется запасным.")) {
+          try { await enableBio(); } catch (e) { if (e && e.message !== "auth") toast("Отпечаток не включён", true); }
+        }
       } else {
         const r = await fetch("/api/unlock", {method: "POST", credentials: "same-origin", headers: {"Content-Type": "application/json"}, body: JSON.stringify({pin: v})});
         const d = await r.json().catch(() => ({}));
@@ -225,6 +261,8 @@ function showPin(mode) {
   $("#app").querySelector('[data-x="del"]').onclick = () => { v = v.slice(0, -1); draw(); };
   $("#app").querySelector('[data-x="ok"]').onclick = submit;
   $("#pout").onclick = async () => { try { await api("/api/logout", {json: {}}); } catch (_) {} showLogin(); };
+  const tryBio = async () => { const ok = await bioUnlock(); if (ok) boot(); };
+  if ($("#pbio")) { $("#pbio").onclick = tryBio; setTimeout(tryBio, 300); }
   draw();
 }
 
@@ -479,11 +517,22 @@ async function more(v) {
       <label>Имя</label><input id="uname" placeholder="Отправитель 1">
       <label>Роль</label><select id="urole"><option value="sender">Отправитель</option><option value="cashier">Раздатчик</option></select>
       <button class="btn" id="usave" style="width:100%;margin-top:12px">Сохранить</button></div>
-    <div class="btns"><a class="btn sec" style="text-align:center;text-decoration:none" href="/api/export.csv">📥 Excel (CSV)</a><button class="btn sec" id="cpin">🔐 Сменить PIN</button><button class="btn sec" id="out">🚪 Выйти</button></div>`;
+    <div class="btns"><a class="btn sec" style="text-align:center;text-decoration:none" href="/api/export.csv">📥 Excel (CSV)</a><button class="btn sec" id="cpin">🔐 Сменить PIN</button><button class="btn sec" id="cbio" style="display:none"></button><button class="btn sec" id="out">🚪 Выйти</button></div>`;
   v.querySelectorAll("[data-ed]").forEach(b => b.onclick = () => { const u = us.find(x => String(x.id) === b.dataset.ed); $("#uid").value = u.id; $("#uname").value = u.name; $("#urole").value = u.role; $("#uname").focus(); });
   v.querySelectorAll("[data-rm]").forEach(b => b.onclick = async () => { if (!confirm("Отключить пользователя?")) return; await api("/api/users/" + b.dataset.rm, {method: "DELETE"}); toast("Отключён"); render(); });
   $("#usave").onclick = async () => { await api("/api/users", {json: {id: $("#uid").value, name: $("#uname").value, role: $("#urole").value}}); toast("Сохранено"); META = await api("/api/meta"); render(); };
   $("#cpin").onclick = () => showPin("setup");
+  bioAvailable().then(av => {
+    const b = $("#cbio"); if (!b || (!av && !BIO)) return;
+    b.style.display = ""; b.textContent = BIO ? "👆 Выключить отпечаток" : "👆 Включить вход по отпечатку";
+    b.onclick = async () => {
+      try {
+        if (BIO) { await api("/api/bio/disable", {json: {}}); BIO = false; toast("Вход по отпечатку выключен"); }
+        else await enableBio();
+      } catch (e) { if (e && e.message !== "auth") toast("Не получилось: " + (e.message || e), true); }
+      render();
+    };
+  });
   $("#out").onclick = async () => { await api("/api/logout", {json: {}}); showLogin(); };
 }
 

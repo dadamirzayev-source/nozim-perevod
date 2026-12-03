@@ -15,6 +15,7 @@ from aiohttp import web
 from common import ADMIN_ID, PANEL_HOST, PANEL_PASSWORD, PANEL_PORT, UPLOAD_DIR
 import asyncio
 import checks
+import webauthn
 from panel_api import ApiError, PanelAPI
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -24,7 +25,8 @@ ALLOWED_EXT = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".pdf"}
 _fails: dict[str, list[float]] = {}
 LOCK_MIN = 5            # через сколько минут бездействия приложение снова просит PIN
 MAX_PIN_FAILS = 5       # после стольких неверных PIN устройство отключается
-PIN_FREE = {"/api/session", "/api/pin/set", "/api/unlock", "/api/lock", "/api/logout"}
+PIN_FREE = {"/api/session", "/api/pin/set", "/api/unlock", "/api/lock", "/api/logout",
+            "/api/bio/options", "/api/bio/unlock"}
 APPROVAL_FREE = {"/api/session", "/api/logout"}
 OPEN_PATHS = {"/api/login", "/api/recover"}
 _last_recover = [0.0]
@@ -122,7 +124,59 @@ class Panel:
     async def session_info(self, req):
         s = self.ctx.db.session(req.cookies.get(COOKIE))
         return _json({"pin_set": bool(s["pin_hash"]), "unlocked": self.ctx.db.is_unlocked(s),
-                      "approved": bool(s["approved"])})
+                      "approved": bool(s["approved"]), "bio": bool(s["bio_cred_id"])})
+
+    # ---------- отпечаток пальца / Face ID ----------
+    @staticmethod
+    def _rp(req):
+        host = (req.headers.get("X-Forwarded-Host") or req.host or "").split(":")[0]
+        return host, "https://" + host
+
+    async def bio_reg_options(self, req):
+        rp, _ = self._rp(req)
+        return _json(webauthn.registration_options(req.cookies.get(COOKIE), rp, self.ctx.ADMIN_NAME))
+
+    async def bio_register(self, req):
+        token = req.cookies.get(COOKIE)
+        rp, origin = self._rp(req)
+        try:
+            r = webauthn.verify_registration(token, rp, origin, await req.json())
+        except (ValueError, KeyError) as e:
+            return _json({"error": f"Не удалось включить: {e}"}, 400)
+        self.ctx.db.set_bio(token, r["cred_id"], r["public_pem"], r["counter"])
+        await self.ctx.journal("👆 На устройстве включён вход по отпечатку пальца")
+        return _json({"ok": True})
+
+    async def bio_disable(self, req):
+        self.ctx.db.clear_bio(req.cookies.get(COOKIE))
+        return _json({"ok": True})
+
+    async def bio_options(self, req):
+        token = req.cookies.get(COOKIE)
+        s = self.ctx.db.session(token)
+        if not s["approved"] or not s["bio_cred_id"] or not s["pin_hash"]:
+            return _json({"error": "Отпечаток не включён"}, 400)
+        rp, _ = self._rp(req)
+        return _json(webauthn.assertion_options(token, rp, s["bio_cred_id"]))
+
+    async def bio_unlock(self, req):
+        token = req.cookies.get(COOKIE)
+        s = self.ctx.db.session(token)
+        rp, origin = self._rp(req)
+        try:
+            cnt = webauthn.verify_assertion(token, rp, origin, await req.json(), s["bio_cred_id"],
+                                            s["bio_pubkey"], s["bio_counter"])
+        except (ValueError, KeyError, TypeError) as e:
+            left = self.ctx.db.bio_fail(token, MAX_PIN_FAILS)
+            if not left:
+                msg = "⚠️ Много неудачных попыток входа по отпечатку. Устройство отключено."
+                await self.ctx.notify([ADMIN_ID], msg)
+                resp = _json({"error": "Устройство отключено. Войдите по паролю."}, 401)
+                resp.del_cookie(COOKIE, path="/")
+                return resp
+            return _json({"error": f"Отпечаток не принят: {e}"}, 403)
+        self.ctx.db.bio_ok(token, cnt, LOCK_MIN)
+        return _json({"ok": True})
 
     async def pin_set(self, req):
         token = req.cookies.get(COOKIE)
@@ -417,6 +471,11 @@ class Panel:
         r.add_post("/api/pin/set", self.pin_set)
         r.add_post("/api/unlock", self.unlock)
         r.add_post("/api/lock", self.lock)
+        r.add_post("/api/bio/register/options", self.bio_reg_options)
+        r.add_post("/api/bio/register", self.bio_register)
+        r.add_post("/api/bio/disable", self.bio_disable)
+        r.add_post("/api/bio/options", self.bio_options)
+        r.add_post("/api/bio/unlock", self.bio_unlock)
         r.add_get("/api/meta", self.meta)
         r.add_get("/api/transfers", self.transfers)
         r.add_post("/api/transfers", self.create)

@@ -265,7 +265,7 @@ function trRow(t) {
   return `<div class="tr" data-id="${t.id}"><div class="sp">
     <div class="no">№${t.id} · ${esc(t.creator)} · ${dt(t.created_at)}</div>
     <div class="name">${esc(t.recipient_name)} <span class="muted small">${esc(t.recipient_phone)}</span></div>
-    <div class="small muted">от ${esc(t.sender_name)} · код <b class="num">${t.code}</b>${t.comments?` · 💬 ${t.comments}`:""}</div></div>
+    <div class="small muted">от ${esc(t.sender_name)} · код <b class="num">${t.code}</b>${t.comments?` · 💬 ${t.comments}`:""}${t.check_verdict==="suspicious"?` · <b style="color:var(--bad)">⚠️ чек</b>`:""}</div></div>
     <div><div class="amt num">${esc(t.amount_text)}</div><div style="text-align:right;margin-top:4px"><span class="badge b-${t.status}">${ST[t.status]}</span></div></div></div>`;
 }
 
@@ -301,6 +301,8 @@ async function openT(id) {
       ${t.status!=="issued"?`<button class="btn bad" data-a="delete">🗑 Удалить</button>`:`<div class="muted small" style="flex-basis:100%">🔒 Перевод выдан — изменить, отменить или удалить его нельзя.</div>`}
     </div>
     <div class="card"><div class="row"><b>🧾 Чек</b><span class="sp"></span>${t.status!=="issued"?`<label class="btn ghost" style="margin:0">${t.has_check?"Заменить":"Загрузить"}<input type="file" id="chk" accept="image/*,application/pdf" hidden></label>`:""}</div>
+      ${(t.check_lines||[]).map(l => `<div class="small" style="margin:3px 0">${esc(l)}</div>`).join("")}
+      ${t.received_by?`<div class="small muted" style="margin-top:6px">💰 Поступление подтвердил: ${esc(t.received_by)}, ${dt(t.received_at)}</div>`:""}
       ${t.has_check?`<a href="/api/transfers/${t.id}/check" target="_blank"><img class="check" src="/api/transfers/${t.id}/check" alt="Чек" onerror="this.replaceWith(Object.assign(document.createElement('span'),{textContent:'Открыть файл чека',className:'muted'}))"></a>`:`<div class="muted small">Чека нет</div>`}</div>
     <div class="card"><b>💬 Комментарии</b>
       ${t.comments_list.map(c => `<div class="cm"><div class="small muted">${esc(c.author)} · ${dt(c.at)}</div>${esc(c.text)}</div>`).join("") || `<div class="muted small">Пока нет</div>`}
@@ -355,13 +357,37 @@ async function newForm(v) {
   $("#nf").onsubmit = async e => {
     e.preventDefault();
     const fd = new FormData(e.target);
-    if (!fd.get("check") || !fd.get("check").size) fd.delete("check");
-    $("#nsub").disabled = true;
+    const file = fd.get("check");
+    $("#nsub").disabled = true; $("#nsub").textContent = "🔎 Проверяю чек…";
+    let an;
     try {
-      const t = await api("/api/transfers", {method: "POST", body: fd});
-      toast("Перевод №" + t.id + " создан. Код: " + t.code);
-      S.status = "pending"; TAB = "list"; await render(); openT(t.id);
-    } catch (_) { $("#nsub").disabled = false; }
+      const af = new FormData();
+      if (file && file.size) af.append("check", file);
+      af.append("amount_usd", fd.get("amount_usd") || "0"); af.append("amount_uzs", fd.get("amount_uzs") || "0");
+      an = await api("/api/checks/analyze", {method: "POST", body: af});
+    } catch (_) { $("#nsub").disabled = false; $("#nsub").textContent = "Создать перевод"; return; }
+    $("#nsub").disabled = false; $("#nsub").textContent = "Создать перевод";
+    const bad = an.result.verdict === "suspicious";
+    const s = sheet(`<div class="row"><b style="font-size:18px">Проверка чека</b><span class="sp"></span><button class="btn ghost" onclick="closeSheet()">✕</button></div>
+      <div class="card" style="${bad ? "border:2px solid var(--bad)" : ""}">${an.lines.map(l => `<div style="margin:4px 0">${esc(l)}</div>`).join("")}</div>
+      <div class="card"><b>${money(fd.get("amount_usd"), fd.get("amount_uzs"))}</b> → ${esc(fd.get("recipient_name"))}<br>
+        <label style="display:flex;gap:10px;align-items:center;color:var(--ink);font-size:15px;margin-top:12px">
+        <input type="checkbox" id="rcv" style="width:22px;height:22px">Я проверил в банке: деньги поступили на счёт</label></div>
+      <div class="btns"><button class="btn ${bad ? "bad" : "ok"}" id="cgo2" disabled>${bad ? "⚠️ Всё равно создать" : "💰 Создать перевод"}</button>
+      <button class="btn sec" onclick="closeSheet()">Отмена</button></div>`);
+    $("#rcv").onchange = ev => { $("#cgo2").disabled = !ev.target.checked; };
+    $("#cgo2").onclick = async () => {
+      const cf = new FormData();
+      for (const k of ["sender_name","sender_phone","amount_usd","amount_uzs","recipient_name","recipient_phone","comment"]) cf.append(k, fd.get(k) || "");
+      if (an.ref) cf.append("check_ref", an.ref);
+      cf.append("received", "1");
+      $("#cgo2").disabled = true;
+      try {
+        const t = await api("/api/transfers", {method: "POST", body: cf});
+        closeSheet(); toast("Перевод №" + t.id + " создан. Код: " + t.code);
+        S.status = "pending"; TAB = "list"; await render(); openT(t.id);
+      } catch (_) { $("#cgo2").disabled = false; }
+    };
   };
 }
 

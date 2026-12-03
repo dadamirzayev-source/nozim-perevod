@@ -8,6 +8,9 @@ echo "=== Установка программ ==="
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq python3 python3-venv sqlite3 >/dev/null
+echo "=== Программы для проверки чеков (распознавание текста, QR) ==="
+apt-get install -y -qq tesseract-ocr tesseract-ocr-rus zbar-tools poppler-utils >/dev/null || echo "!!! Не удалось установить программы проверки чеков"
+apt-get install -y -qq tesseract-ocr-uzb tesseract-ocr-uzb-cyrl >/dev/null 2>&1 || true
 
 echo "=== Установка библиотек ==="
 [ -d venv ] || python3 -m venv venv

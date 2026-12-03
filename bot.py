@@ -32,6 +32,7 @@ from db import (DB, EDITABLE_FIELDS, ROLE_ADMIN, ROLE_CASHIER, ROLE_SENDER,
 
 from common import *  # noqa: F401,F403  (настройки и форматирование)
 from common import export_csv
+import checks
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 db = DB(DB_PATH)
@@ -108,7 +109,17 @@ def card_text(t) -> str:
         src = "из кассы" if db.issued_from_cash(t["id"]) else "лично, не из кассы"
         lines.append(f"✅ Выдал: {h(db.user_name(t['issued_by']))} ({src}), {local(t['issued_at'])}")
         lines.append("🔒 Перевод выдан — изменить, отменить или удалить его нельзя.")
-    lines.append(f"🧾 Чек: {'есть' if t['check_file_id'] else 'нет'}")
+    cr = db.check_result(t)
+    if cr:
+        verdict = {"suspicious": "⚠️ <b>подозрительный</b>", "attention": "🟡 есть замечания",
+                   "ok": "✅ замечаний нет"}.get(cr.get("verdict"), "")
+        lines.append(f"🧾 Чек: {'есть' if t['check_file_id'] else 'нет'} — {verdict}")
+        for f in cr.get("flags", [])[:4]:
+            lines.append(f"   {({'high': '🔴', 'mid': '🟠', 'low': '🟡'})[f['level']]} {h(f['text'])}")
+    else:
+        lines.append(f"🧾 Чек: {'есть' if t['check_file_id'] else 'нет'}")
+    if t["received_by"]:
+        lines.append(f"💰 Поступление денег подтвердил: {h(db.user_name(t['received_by']))}, {local(t['received_at'])}")
     cc = db.comment_count(t["id"])
     if cc:
         last = db.comments(t["id"])[-1]
@@ -443,17 +454,52 @@ async def c_r_phone(m: Message, state: FSMContext):
 async def c_comment(m: Message, state: FSMContext):
     await state.update_data(comment="" if m.text == B_SKIP else m.text.strip())
     d = await state.get_data()
+    wait = await m.answer("🔎 Проверяю чек…")
+    cr = await analyze_check(d["check_file_id"], d["amount_usd"], d["amount_uzs"])
+    await state.update_data(check_result=cr)
     await state.set_state(Create.confirm)
+    try:
+        await wait.delete()
+    except Exception:
+        pass
     text = (
         "Проверьте перевод:\n\n"
         f"👤 Отправитель: {h(d['sender_name'])}, {h(d['sender_phone'])}\n"
-        f"🧾 Чек: {'есть' if d['check_file_id'] else 'нет'}\n"
         f"💵 Сумма: <b>{money(d['amount_usd'], d['amount_uzs'])}</b>\n"
         f"🎯 Получатель: {h(d['recipient_name'])}, {h(d['recipient_phone'])}\n"
         + (f"💬 Комментарий: {h(d['comment'])}\n" if d["comment"] else "")
+        + "\n" + "\n".join(h(x) for x in checks.summary_lines(cr))
+        + "\n\n<b>Проверьте в своём банке, что деньги поступили.</b> "
+          "Перевод создаётся только после вашего подтверждения."
     )
-    kb = InlineKeyboardMarkup(inline_keyboard=[[ib("✅ Создать", "cr:ok"), ib("🚫 Отмена", "cr:no")]])
+    ok_text = ("⚠️ Я проверил банк: деньги поступили — создать" if cr["verdict"] == "suspicious"
+               else "💰 Деньги поступили — создать перевод")
+    kb = InlineKeyboardMarkup(inline_keyboard=[[ib(ok_text, "cr:ok")], [ib("🚫 Деньги не поступили / отмена", "cr:no")]])
     await m.answer(text, reply_markup=kb)
+
+
+async def _file_bytes(fid):
+    """Скачать чек: из Telegram или с диска (если загружен через приложение)."""
+    if fid.startswith("local:"):
+        with open(fid[6:], "rb") as f:
+            return f.read(), fid[6:]
+    real = fid[4:] if fid.startswith("doc:") else fid
+    f = await bot.get_file(real)
+    buf = await bot.download(real, destination=io.BytesIO())
+    return buf.getvalue(), f.file_path or "check.jpg"
+
+
+async def analyze_check(fid, usd, uzs, exclude_tid=None):
+    if not fid:
+        return {"verdict": "attention", "flags": [{"level": "low", "text": "Чек не приложен"}], "info": {}}
+    try:
+        data, name = await _file_bytes(fid)
+        snap = checks.Snapshot(db, exclude_tid)
+        return await asyncio.to_thread(checks.analyze, data, name, usd, uzs, snap, exclude_tid)
+    except Exception as e:
+        logging.exception("check analyze: %s", e)
+        return {"verdict": "attention", "flags": [{"level": "low", "text": "Не удалось проверить чек автоматически"}],
+                "info": {}}
 
 
 @router.callback_query(F.data.startswith("cr:"))
@@ -464,21 +510,29 @@ async def c_confirm(c: CallbackQuery, state: FSMContext):
     d = await state.get_data()
     await state.clear()
     if c.data == "cr:no":
-        await c.message.edit_text("Создание отменено.")
+        await c.message.edit_text("Создание отменено: поступление денег не подтверждено.")
         await c.message.answer("Меню:", reply_markup=menu_kb(u))
         return await c.answer()
+    cr = d.get("check_result") or {}
     tid = db.create_transfer(u["tg_id"], d["sender_name"], d["sender_phone"], d["check_file_id"],
-                             d["amount_usd"], d["amount_uzs"], d["recipient_name"], d["recipient_phone"])
+                             d["amount_usd"], d["amount_uzs"], d["recipient_name"], d["recipient_phone"],
+                             check_result=cr)
     if d.get("comment"):
         db.add_comment(tid, u["tg_id"], d["comment"])
     t = db.get_transfer(tid)
-    await c.message.edit_text("✅ Перевод создан.")
+    await c.message.edit_text("✅ Поступление подтверждено, перевод создан.")
     await c.message.answer(card_text(t), reply_markup=card_kb(t, u))
     await c.message.answer(
         f"Секретный код для клиента: <b><code>{t['code']}</code></b>", reply_markup=menu_kb(u))
+    warn = ""
+    if cr.get("verdict") == "suspicious":
+        warn = "\n\n" + "\n".join(h(x) for x in checks.summary_lines(cr)) + \
+               f"\n(создатель подтвердил, что деньги поступили)"
     await notify([ADMIN_ID] + cashier_ids(),
-                 f"🆕 Новый перевод от {h(u['name'])}\n{short(t)}", tid, exclude=u["tg_id"])
-    await journal(f"🆕 Создан {short(t)} ({h(u['name'])})")
+                 f"🆕 Новый перевод от {h(u['name'])}\n{short(t)}{warn}", tid, exclude=u["tg_id"])
+    if warn and u["tg_id"] != ADMIN_ID:
+        pass  # НОЗИМ уже получил уведомление выше вместе с причинами
+    await journal(f"🆕 Создан {short(t)} ({h(u['name'])})" + (" ⚠️ чек подозрительный" if warn else ""))
     await c.answer()
 
 
@@ -707,6 +761,12 @@ async def edit_value(m: Message, state: FSMContext):
         db.update_field(tid, field, value, u["tg_id"])
     except ValueError as e:
         return await m.answer("⚠️ " + h(str(e)), reply_markup=menu_kb(u))
+    if field in ("check_file_id", "amount_usd", "amount_uzs"):
+        t0 = db.get_transfer(tid)
+        if t0["check_file_id"]:
+            cr = await analyze_check(t0["check_file_id"], t0["amount_usd"], t0["amount_uzs"], exclude_tid=tid)
+            db.set_check_result(tid, cr)
+            await m.answer("\n".join(h(x) for x in checks.summary_lines(cr)))
     await m.answer("✏️ Изменено.", reply_markup=menu_kb(u))
     t = db.get_transfer(tid)
     await m.answer(card_text(t), reply_markup=card_kb(t, u))

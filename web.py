@@ -13,6 +13,8 @@ import uuid
 from aiohttp import web
 
 from common import ADMIN_ID, PANEL_HOST, PANEL_PASSWORD, PANEL_PORT, UPLOAD_DIR
+import asyncio
+import checks
 from panel_api import ApiError, PanelAPI
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -219,12 +221,47 @@ class Panel:
         except ApiError as e:
             return _json({"error": str(e)}, 404)
 
-    async def create(self, req):
+    def _valid_ref(self, ref):
+        """Ссылка на чек, загруженный на шаге проверки (только из папки uploads)."""
+        if not ref or not ref.startswith("local:"):
+            return None
+        path = os.path.normpath(ref[6:])
+        if os.path.dirname(path) != os.path.normpath(UPLOAD_DIR) or not os.path.isfile(path):
+            return None
+        return "local:" + path
+
+    async def _analyze(self, ref, usd, uzs, exclude_tid=None):
+        if not ref:
+            return {"verdict": "attention", "flags": [{"level": "low", "text": "Чек не приложен"}], "info": {}}
+        path = ref[6:]
+        with open(path, "rb") as f:
+            data = f.read()
+        from common import parse_amount
+        u = parse_amount(str(usd or "0")) or 0
+        z = parse_amount(str(uzs or "0")) or 0
+        snap = checks.Snapshot(self.ctx.db, exclude_tid)
+        return await asyncio.to_thread(checks.analyze, data, path, u, z, snap, exclude_tid)
+
+    async def analyze(self, req):
+        """Шаг 1: загрузить чек и проверить его. Перевод ещё не создаётся."""
         try:
             data, fid = await self._read_multipart(req)
         except ApiError as e:
             return _json({"error": str(e)}, 400)
-        return await self.run(self.api.create, data, fid)
+        res = await self._analyze(fid, data.get("amount_usd"), data.get("amount_uzs"))
+        return _json({"ref": fid, "result": res, "lines": checks.summary_lines(res)})
+
+    async def create(self, req):
+        """Шаг 2: создать перевод — только с подтверждением «деньги поступили»."""
+        try:
+            data, fid = await self._read_multipart(req)
+        except ApiError as e:
+            return _json({"error": str(e)}, 400)
+        if data.get("received") != "1":
+            return _json({"error": "Подтвердите, что деньги поступили на счёт"}, 400)
+        ref = fid or self._valid_ref(data.get("check_ref"))
+        res = await self._analyze(ref, data.get("amount_usd"), data.get("amount_uzs"))
+        return await self.run(self.api.create, data, ref, res)
 
     async def upload_check(self, req):
         try:
@@ -233,7 +270,14 @@ class Panel:
                 raise ApiError("Файл не получен")
         except ApiError as e:
             return _json({"error": str(e)}, 400)
-        return await self.run(self.api.set_check, req.match_info["id"], fid)
+        tid = int(req.match_info["id"])
+        resp = await self.run(self.api.set_check, tid, fid)
+        if resp.status == 200:
+            t = self.ctx.db.get_transfer(tid)
+            res = await self._analyze(fid, t["amount_usd"], t["amount_uzs"], exclude_tid=tid)
+            self.ctx.db.set_check_result(tid, res)
+            return _json(self.api.detail(tid))
+        return resp
 
     async def action(self, req):
         tid, act = req.match_info["id"], req.match_info["action"]
@@ -317,6 +361,7 @@ class Panel:
         r.add_get("/api/meta", self.meta)
         r.add_get("/api/transfers", self.transfers)
         r.add_post("/api/transfers", self.create)
+        r.add_post("/api/checks/analyze", self.analyze)
         r.add_get("/api/transfers/{id:\\d+}", self.transfer)
         r.add_get("/api/transfers/{id:\\d+}/check", self.get_check)
         r.add_post("/api/transfers/{id:\\d+}/check", self.upload_check)

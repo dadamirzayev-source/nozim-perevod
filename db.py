@@ -104,6 +104,11 @@ class DB:
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.conn.executescript(SCHEMA)
+        for col in ("check_hash TEXT", "check_result TEXT", "received_by INTEGER", "received_at TEXT"):
+            try:
+                self.conn.execute(f"ALTER TABLE transfers ADD COLUMN {col}")
+            except sqlite3.OperationalError:
+                pass
         for col in ("pin_hash TEXT", "unlocked_until TEXT", "pin_fails INTEGER NOT NULL DEFAULT 0",
                     "device TEXT"):
             try:
@@ -184,20 +189,54 @@ class DB:
         return f"{random.randint(0, 9999):04d}"
 
     def create_transfer(self, creator_id, sender_name, sender_phone, check_file_id,
-                        amount_usd, amount_uzs, recipient_name, recipient_phone) -> int:
+                        amount_usd, amount_uzs, recipient_name, recipient_phone,
+                        check_result=None) -> int:
+        """Создаётся только после того, как создатель подтвердил: деньги поступили."""
+        import json as _json
         code = self._new_code()
+        cr = check_result or {}
         cur = self.conn.execute(
             "INSERT INTO transfers(created_at,creator_id,sender_name,sender_phone,check_file_id,"
-            "amount_usd,amount_uzs,recipient_name,recipient_phone,code,status) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            "amount_usd,amount_uzs,recipient_name,recipient_phone,code,status,"
+            "check_hash,check_result,received_by,received_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (iso(now_utc()), creator_id, sender_name, sender_phone, check_file_id,
-             float(amount_usd), int(amount_uzs), recipient_name, recipient_phone, code, ST_PENDING),
+             float(amount_usd), int(amount_uzs), recipient_name, recipient_phone, code, ST_PENDING,
+             cr.get("info", {}).get("hash"), _json.dumps(cr, ensure_ascii=False) if cr else None,
+             creator_id, iso(now_utc())),
         )
         self.conn.commit()
         tid = cur.lastrowid
+        verdict = {"suspicious": " ⚠️ чек подозрительный", "attention": " (у чека замечания)"}.get(
+            cr.get("verdict"), "")
         self.log(creator_id, "create", tid,
-                 f"USD {amount_usd}, сум {amount_uzs}, получатель {recipient_name}")
+                 f"USD {amount_usd}, сум {amount_uzs}, получатель {recipient_name}; "
+                 f"поступление денег подтверждено{verdict}")
         return tid
+
+    def check_hashes(self, exclude_tid=None):
+        return [(r["id"], r["check_hash"]) for r in self.conn.execute(
+            "SELECT id, check_hash FROM transfers WHERE check_hash IS NOT NULL AND id != ?",
+            (exclude_tid or 0,))]
+
+    def find_op_no(self, op_no, exclude_tid=None):
+        r = self.conn.execute(
+            "SELECT id FROM transfers WHERE check_result LIKE ? AND id != ? ORDER BY id LIMIT 1",
+            (f'%"op_no": "{op_no}"%', exclude_tid or 0)).fetchone()
+        return r["id"] if r else None
+
+    def check_result(self, t):
+        import json as _json
+        try:
+            return _json.loads(t["check_result"]) if t["check_result"] else None
+        except (ValueError, TypeError):
+            return None
+
+    def set_check_result(self, tid, cr):
+        import json as _json
+        self.conn.execute("UPDATE transfers SET check_hash=?, check_result=? WHERE id=?",
+                          (cr.get("info", {}).get("hash"), _json.dumps(cr, ensure_ascii=False), tid))
+        self.conn.commit()
 
     def get_transfer(self, tid: int):
         return self.conn.execute("SELECT * FROM transfers WHERE id=?", (tid,)).fetchone()

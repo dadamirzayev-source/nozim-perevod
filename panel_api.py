@@ -56,6 +56,9 @@ class PanelAPI:
             "issued_by": (self.db.user_name(t["issued_by"]) + (" (из кассы)" if self.db.issued_from_cash(t["id"])
                           else " (лично)")) if t["issued_by"] else None,
             "has_check": bool(t["check_file_id"]), "comments": self.db.comment_count(t["id"]),
+            "check_verdict": (self.db.check_result(t) or {}).get("verdict"),
+            "received_by": self.db.user_name(t["received_by"]) if t["received_by"] else None,
+            "received_at": _ts(t["received_at"]),
         }
 
     # ---------- переводы ----------
@@ -75,6 +78,10 @@ class PanelAPI:
     def detail(self, tid):
         t = self._t(tid)
         d = self._row(t)
+        cr = self.db.check_result(t)
+        if cr:
+            import checks
+            d["check_lines"] = checks.summary_lines(cr)
         d["comments_list"] = [{"author": self.db.user_name(c["author_id"]), "text": c["text"],
                                "at": _ts(c["created_at"])} for c in self.db.comments(t["id"])]
         d["reminders"] = [{"at": _ts(r["remind_at"]), "text": r["text"],
@@ -83,7 +90,7 @@ class PanelAPI:
                          "action": a["action"], "details": a["details"]} for a in self.db.audit_for(t["id"])]
         return d
 
-    def create(self, data, check_file_id=None):
+    def create(self, data, check_file_id=None, check_result=None):
         req = ["sender_name", "sender_phone", "recipient_name", "recipient_phone"]
         for k in req:
             if not str(data.get(k, "")).strip():
@@ -96,11 +103,16 @@ class PanelAPI:
             raise ApiError("Укажите сумму в USD или в сумах")
         tid = self.db.create_transfer(self.actor, data["sender_name"].strip(), data["sender_phone"].strip(),
                                       check_file_id, usd, int(round(uzs)),
-                                      data["recipient_name"].strip(), data["recipient_phone"].strip())
+                                      data["recipient_name"].strip(), data["recipient_phone"].strip(),
+                                      check_result=check_result)
         if str(data.get("comment", "")).strip():
             self.db.add_comment(tid, self.actor, data["comment"].strip())
         t = self._t(tid)
-        ev = [{"to": self._cashiers(), "text": f"🆕 Новый перевод от {h(self.db.user_name(self.actor))}\n{_short(t)}",
+        warn = ""
+        if (check_result or {}).get("verdict") == "suspicious":
+            import checks
+            warn = "\n" + "\n".join(h(x) for x in checks.summary_lines(check_result))
+        ev = [{"to": self._cashiers(), "text": f"🆕 Новый перевод от {h(self.db.user_name(self.actor))}\n{_short(t)}{warn}",
                "tid": tid},
               {"journal": f"🆕 Создан {_short(t)} ({h(self.db.user_name(self.actor))}, панель)"}]
         return self.detail(tid), ev

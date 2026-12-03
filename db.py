@@ -97,6 +97,10 @@ CREATE TABLE IF NOT EXISTS sender_payments (
     decided_by INTEGER,
     decided_at TEXT
 );
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT
+);
 CREATE INDEX IF NOT EXISTS ix_tr_status ON transfers(status);
 CREATE INDEX IF NOT EXISTS ix_tr_creator ON transfers(creator_id);
 """
@@ -135,7 +139,7 @@ class DB:
             except sqlite3.OperationalError:
                 pass
         for col in ("pin_hash TEXT", "unlocked_until TEXT", "pin_fails INTEGER NOT NULL DEFAULT 0",
-                    "device TEXT"):
+                    "device TEXT", "approved INTEGER NOT NULL DEFAULT 1", "ip TEXT"):
             try:
                 self.conn.execute(f"ALTER TABLE sessions ADD COLUMN {col}")
             except sqlite3.OperationalError:
@@ -627,14 +631,60 @@ class DB:
         ).fetchall()
 
     # ---------- сессии веб-панели (вход по паролю + PIN) ----------
-    def new_session(self, days=30, device="") -> str:
+    def new_session(self, days=30, device="", ip="", approved=False) -> str:
+        """Новое устройство. Пока НОЗИМ не подтвердит вход в Telegram — approved=0, доступа нет."""
         import secrets
         token = secrets.token_urlsafe(32)
         self.conn.execute(
-            "INSERT INTO sessions(token,created_at,expires_at,device) VALUES(?,?,?,?)",
-            (token, iso(now_utc()), iso(now_utc() + timedelta(days=days)), device[:200]))
+            "INSERT INTO sessions(token,created_at,expires_at,device,ip,approved) VALUES(?,?,?,?,?,?)",
+            (token, iso(now_utc()), iso(now_utc() + timedelta(days=days)), device[:200], ip[:60], int(approved)))
         self.conn.commit()
         return token
+
+    def session_by_id(self, sid):
+        return self.conn.execute("SELECT rowid AS sid, * FROM sessions WHERE rowid=?", (sid,)).fetchone()
+
+    def session_id(self, token):
+        r = self.conn.execute("SELECT rowid FROM sessions WHERE token=?", (token,)).fetchone()
+        return r[0] if r else None
+
+    def approve_session(self, sid) -> bool:
+        cur = self.conn.execute("UPDATE sessions SET approved=1 WHERE rowid=? AND approved=0", (sid,))
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    def drop_session_id(self, sid):
+        self.conn.execute("DELETE FROM sessions WHERE rowid=?", (sid,))
+        self.conn.commit()
+
+    def sessions_list(self):
+        return self.conn.execute("SELECT rowid AS sid, * FROM sessions ORDER BY created_at DESC").fetchall()
+
+    def drop_all_sessions(self):
+        self.conn.execute("DELETE FROM sessions")
+        self.conn.commit()
+
+    # ---------- настройки (пароль приложения) ----------
+    def get_setting(self, key, default=None):
+        r = self.conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        return r["value"] if r else default
+
+    def set_setting(self, key, value):
+        self.conn.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                          (key, value))
+        self.conn.commit()
+
+    def set_panel_password(self, pw: str):
+        import os as _os
+        self.set_setting("panel_pw_hash", self._pin_hash(pw, _os.urandom(16)))
+
+    def check_panel_password(self, pw: str, env_pw: str) -> bool:
+        import hmac
+        hsh = self.get_setting("panel_pw_hash")
+        if hsh:
+            salt_hex, _ = hsh.split("$", 1)
+            return hmac.compare_digest(self._pin_hash(pw, bytes.fromhex(salt_hex)), hsh)
+        return bool(env_pw) and hmac.compare_digest(pw.encode(), env_pw.encode())
 
     def session(self, token):
         """Действующая сессия или None."""
@@ -643,6 +693,8 @@ class DB:
         r = self.conn.execute("SELECT * FROM sessions WHERE token=?", (token,)).fetchone()
         if not r or parse_iso(r["expires_at"]) <= now_utc():
             return None
+        if not r["approved"] and now_utc() - parse_iso(r["created_at"]) > timedelta(minutes=10):
+            return None   # вход не подтвердили за 10 минут
         return r
 
     def check_session(self, token) -> bool:

@@ -119,6 +119,10 @@ async function api(path, opt = {}) {
   if (o.json) { o.method = o.method || "POST"; o.headers = {"Content-Type": "application/json"}; o.body = JSON.stringify(o.json); delete o.json; }
   const r = await fetch(path, o);
   if (r.status === 401) { showLogin(); throw new Error("auth"); }
+  if (r.status === 403 && path !== "/api/login") {
+    const d0 = await r.clone().json().catch(() => ({}));
+    if (d0.error === "approval") { showWaiting(); throw new Error("auth"); }
+  }
   if (r.status === 423) { showPin("unlock"); throw new Error("auth"); }
   if (r.status === 428) { showPin("setup"); throw new Error("auth"); }
   const d = await r.json().catch(() => ({}));
@@ -127,15 +131,39 @@ async function api(path, opt = {}) {
 }
 
 /* ---------- вход ---------- */
-function showLogin() {
+function showLogin(note) {
   $("#app").innerHTML = `<div class="login"><form class="card" id="lf">
     <h2>НОЗИМ</h2><div class="muted small">Панель управления переводами</div>
+    ${note ? `<div class="alert" style="margin-top:12px">${esc(note)}</div>` : ""}
     <label>Пароль</label><input type="password" id="pw" autocomplete="current-password" required>
-    <button class="btn" style="width:100%;margin-top:14px">Войти</button></form></div>`;
+    <button class="btn" style="width:100%;margin-top:14px">Войти</button>
+    <button type="button" class="btn ghost small" id="forgot" style="width:100%;margin-top:6px">Забыли пароль?</button></form></div>`;
   $("#lf").onsubmit = async e => {
     e.preventDefault();
-    try { await api("/api/login", {json: {password: $("#pw").value}}); boot(); } catch (_) {}
+    try { await api("/api/login", {json: {password: $("#pw").value}}); showWaiting(); } catch (_) {}
   };
+  $("#forgot").onclick = async () => {
+    try { const d = await api("/api/recover", {json: {}}); showLogin(d.message); } catch (_) {}
+  };
+}
+
+// Новый телефон: ждём, пока НОЗИМ разрешит вход в Telegram
+let waitTimer = null;
+function showWaiting() {
+  clearInterval(waitTimer);
+  $("#app").innerHTML = `<div class="pin"><img src="/static/icons/icon-192.png" alt="">
+    <h2>Подтвердите вход в Telegram</h2>
+    <div style="text-align:center;opacity:.85;max-width:300px">Бот отправил НОЗИМу запрос «Вход с нового устройства». Нажмите там <b>«✅ Разрешить»</b>.</div>
+    <div class="msg" id="wm">Ожидаю…</div><button class="link" id="wout">Отмена</button></div>`;
+  $("#wout").onclick = async () => { clearInterval(waitTimer); try { await fetch("/api/logout", {method: "POST", credentials: "same-origin"}); } catch (_) {} showLogin(); };
+  waitTimer = setInterval(async () => {
+    try {
+      const r = await fetch("/api/session", {credentials: "same-origin"});
+      if (r.status === 401) { clearInterval(waitTimer); return showLogin("Вход запрещён или время ожидания истекло."); }
+      const d = await r.json();
+      if (d.approved) { clearInterval(waitTimer); boot(); }
+    } catch (_) {}
+  }, 3000);
 }
 
 /* ---------- каркас ---------- */
@@ -156,6 +184,7 @@ async function render() {
 async function boot() {
   let st;
   try { st = await api("/api/session"); } catch (_) { return; }
+  if (!st.approved) return showWaiting();
   if (!st.pin_set) return showPin("setup");
   if (!st.unlocked) return showPin("unlock");
   try { META = await api("/api/meta"); } catch (_) { return; }

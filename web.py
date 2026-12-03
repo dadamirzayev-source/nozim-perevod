@@ -25,6 +25,20 @@ _fails: dict[str, list[float]] = {}
 LOCK_MIN = 5            # через сколько минут бездействия приложение снова просит PIN
 MAX_PIN_FAILS = 5       # после стольких неверных PIN устройство отключается
 PIN_FREE = {"/api/session", "/api/pin/set", "/api/unlock", "/api/lock", "/api/logout"}
+APPROVAL_FREE = {"/api/session", "/api/logout"}
+OPEN_PATHS = {"/api/login", "/api/recover"}
+_last_recover = [0.0]
+
+
+def device_name(ua: str) -> str:
+    import re as _re
+    m = _re.search(r"\(([^)]*)\)", ua or "")
+    inside = m.group(1) if m else (ua or "неизвестно")
+    parts = [x.strip() for x in inside.split(";") if x.strip() and x.strip() not in ("Linux", "U", "wv", "K")]
+    name = ", ".join(parts[:3]) or "неизвестно"
+    if "Android" in (ua or "") and "wv" in (ua or ""):
+        name += " (приложение)"
+    return name[:80]
 
 
 def _ip(req):
@@ -83,11 +97,13 @@ class Panel:
     @web.middleware
     async def auth_mw(self, req, handler):
         p = req.path
-        if p.startswith("/api/") and p != "/api/login":
+        if p.startswith("/api/") and p not in OPEN_PATHS:
             token = req.cookies.get(COOKIE)
             sess = self.ctx.db.session(token)
             if not sess:
                 return _json({"error": "auth"}, 401)
+            if not sess["approved"] and p not in APPROVAL_FREE:
+                return _json({"error": "approval"}, 403)
             if p not in PIN_FREE:
                 if not sess["pin_hash"]:
                     return _json({"error": "pin_setup"}, 428)
@@ -105,7 +121,8 @@ class Panel:
     # ---------- PIN ----------
     async def session_info(self, req):
         s = self.ctx.db.session(req.cookies.get(COOKIE))
-        return _json({"pin_set": bool(s["pin_hash"]), "unlocked": self.ctx.db.is_unlocked(s)})
+        return _json({"pin_set": bool(s["pin_hash"]), "unlocked": self.ctx.db.is_unlocked(s),
+                      "approved": bool(s["approved"])})
 
     async def pin_set(self, req):
         token = req.cookies.get(COOKIE)
@@ -148,19 +165,37 @@ class Panel:
             data = await req.json()
         except Exception:
             data = {}
-        if not hmac.compare_digest(str(data.get("password", "")).encode(), PANEL_PASSWORD.encode()):
+        if not self.ctx.db.check_panel_password(str(data.get("password", "")), PANEL_PASSWORD):
             recent.append(now)
             logging.warning("Неверный пароль панели с %s", ip)
+            if len(recent) >= 3:
+                await self.ctx.notify([ADMIN_ID], f"⚠️ Неверный пароль приложения {len(recent)} раз подряд (IP {ip}).")
             return _json({"error": "Неверный пароль"}, 403)
-        token = self.ctx.db.new_session(device=req.headers.get("User-Agent", ""))
-        resp = _json({"ok": True})
+        ua = req.headers.get("User-Agent", "")
+        token = self.ctx.db.new_session(device=ua, ip=ip, approved=False)
+        sid = self.ctx.db.session_id(token)
+        resp = _json({"ok": True, "approval": True})
         secure = req.secure or req.headers.get("X-Forwarded-Proto") == "https"
         resp.set_cookie(COOKIE, token, max_age=30 * 86400, httponly=True, secure=secure,
                         samesite="Strict", path="/")
-        msg = f"🔑 Новый вход в приложение НОЗИМа по паролю (IP {ip}). Если это не вы — смените PANEL_PASSWORD."
-        await self.ctx.notify([ADMIN_ID], msg)
-        await self.ctx.journal(msg)
+        await self.ctx.send(ADMIN_ID,
+                            f"🔐 <b>Вход в приложение с нового устройства</b>\n"
+                            f"Устройство: {self.ctx.h(device_name(ua))}\nIP: {ip}\n\n"
+                            f"Если это вы — нажмите «Разрешить». Если нет — «Запретить» и смените пароль.",
+                            self.ctx.dev_kb(sid))
+        await self.ctx.journal(f"🔐 Запрос входа в приложение (IP {ip}, {self.ctx.h(device_name(ua))})")
         return resp
+
+    async def recover(self, req):
+        """«Забыли пароль?» — новый пароль может получить только НОЗИМ в своём Telegram."""
+        now = time.time()
+        if now - _last_recover[0] > 600:
+            _last_recover[0] = now
+            await self.ctx.send(ADMIN_ID,
+                                f"🔑 Кто-то нажал «Забыли пароль?» в приложении (IP {_ip(req)}).\n"
+                                f"Если это вы — создайте новый пароль. Все телефоны выйдут из приложения.",
+                                self.ctx.newpw_kb())
+        return _json({"ok": True, "message": "Если вы НОЗИМ — откройте Telegram-бота: там кнопка «Создать новый пароль»."})
 
     async def logout(self, req):
         self.ctx.db.drop_session(req.cookies.get(COOKIE))
@@ -377,6 +412,7 @@ class Panel:
         r.add_static("/static/", STATIC)
         r.add_post("/api/login", self.login)
         r.add_post("/api/logout", self.logout)
+        r.add_post("/api/recover", self.recover)
         r.add_get("/api/session", self.session_info)
         r.add_post("/api/pin/set", self.pin_set)
         r.add_post("/api/unlock", self.unlock)

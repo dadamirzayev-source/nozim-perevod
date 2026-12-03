@@ -69,16 +69,17 @@ B_CASH = "💰 Касса"
 B_REPORT = "📊 Отчёт"
 B_USERS = "👥 Пользователи"
 B_SETTLE = "🤝 Расчёты"
+B_APP = "📱 Приложение"
 B_SETTLE_ME = "🤝 Расчёт с НОЗИМом"
 B_CANCEL = "🚫 Отмена"
 B_SKIP = "Пропустить"
-MENU_BUTTONS = {B_NEW, B_PENDING, B_ALL, B_MINE, B_SEARCH, B_CASH, B_REPORT, B_USERS, B_SETTLE, B_SETTLE_ME}
+MENU_BUTTONS = {B_NEW, B_PENDING, B_ALL, B_MINE, B_SEARCH, B_CASH, B_REPORT, B_USERS, B_SETTLE, B_SETTLE_ME, B_APP}
 
 
 def menu_kb(u):
     r = u["role"]
     if r == ROLE_ADMIN:
-        rows = [[B_NEW, B_PENDING], [B_ALL, B_SEARCH], [B_CASH, B_REPORT], [B_SETTLE, B_USERS]]
+        rows = [[B_NEW, B_PENDING], [B_ALL, B_SEARCH], [B_CASH, B_REPORT], [B_SETTLE, B_USERS], [B_APP]]
     elif r == ROLE_SENDER:
         rows = [[B_NEW, B_MINE], [B_PENDING, B_SEARCH], [B_REPORT, B_SETTLE_ME]]
     else:
@@ -1183,6 +1184,111 @@ async def cb_pay_decide(c: CallbackQuery):
     await c.answer(res, show_alert=True)
 
 
+# ======================= приложение НОЗИМа: устройства и пароль =======================
+def dev_kb(sid):
+    return InlineKeyboardMarkup(inline_keyboard=[[ib("✅ Разрешить", f"dev:ok:{sid}"), ib("⛔ Запретить", f"dev:no:{sid}")]])
+
+
+def newpw_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[[ib("🔑 Создать новый пароль", "app:newpw")]])
+
+
+def _dev_name(ua):
+    try:
+        import web
+        return web.device_name(ua)
+    except Exception:
+        return (ua or "")[:60]
+
+
+def app_text():
+    rows = db.sessions_list()
+    lines = ["📱 <b>Приложение НОЗИМа</b>\n", "Устройства, с которых выполнен вход:"]
+    if not rows:
+        lines.append("— нет")
+    for r in rows:
+        st = "✅" if r["approved"] else "⏳ ждёт подтверждения"
+        lines.append(f"{st} №{r['sid']}: {h(_dev_name(r['device']))} · IP {h(r['ip'] or '?')} · {local(r['created_at'])}")
+    lines.append("\nЕсли видите чужое устройство — отключите его и создайте новый пароль.")
+    return "\n".join(lines)
+
+
+def app_kb():
+    rows = [[ib(f"📵 Отключить №{r['sid']}", f"app:kill:{r['sid']}")] for r in db.sessions_list()[:10]]
+    rows.append([ib("🔑 Новый пароль", "app:newpw"), ib("📵 Выйти на всех", "app:killall")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def m_app(m: Message, state: FSMContext):
+    await state.clear()
+    if not is_admin(me(m.from_user.id)):
+        return
+    await m.answer(app_text(), reply_markup=app_kb())
+
+
+@router.callback_query(F.data.startswith("dev:"))
+async def cb_dev(c: CallbackQuery):
+    if not is_admin(me(c.from_user.id)):
+        return await c.answer("Только для НОЗИМа", show_alert=True)
+    _, act, sid = c.data.split(":")
+    sid = int(sid)
+    s = db.session_by_id(sid)
+    if not s:
+        return await c.answer("Запрос устарел или уже обработан", show_alert=True)
+    if act == "ok":
+        db.approve_session(sid)
+        res = "✅ Вход разрешён"
+    else:
+        db.drop_session_id(sid)
+        res = "⛔ Вход запрещён. Если это были не вы — смените пароль."
+    db.log(c.from_user.id, "device", None, f"{res} №{sid} IP {s['ip']}")
+    await c.message.edit_text(f"🔐 Устройство: {h(_dev_name(s['device']))}, IP {h(s['ip'] or '?')}\n\n{res}",
+                              reply_markup=newpw_kb() if act != "ok" else None)
+    await journal(f"🔐 {res} (IP {h(s['ip'] or '?')})")
+    await c.answer(res, show_alert=True)
+
+
+@router.callback_query(F.data.startswith("app:"))
+async def cb_app(c: CallbackQuery):
+    if not is_admin(me(c.from_user.id)):
+        return await c.answer("Только для НОЗИМа", show_alert=True)
+    parts = c.data.split(":")
+    act = parts[1]
+    if act == "kill":
+        db.drop_session_id(int(parts[2]))
+        await c.message.edit_text(app_text(), reply_markup=app_kb())
+        return await c.answer("Устройство отключено")
+    if act == "killall":
+        await c.answer()
+        return await c.message.answer("Выйти из приложения на ВСЕХ телефонах?", reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[[ib("Да, выйти везде", "app:killallok"), ib("Нет", "app:no")]]))
+    if act == "killallok":
+        db.drop_all_sessions()
+        await c.message.edit_text("📵 Все устройства отключены. Для входа нужен пароль и ваше подтверждение.")
+        return await c.answer("Готово")
+    if act == "newpw":
+        await c.answer()
+        return await c.message.answer("Создать новый пароль приложения? Старый перестанет работать, "
+                                      "все телефоны выйдут из приложения.", reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[[ib("Да, создать", "app:newpwok"), ib("Нет", "app:no")]]))
+    if act == "newpwok":
+        import secrets
+        alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+        pw = "".join(secrets.choice(alphabet) for _ in range(12))
+        db.set_panel_password(pw)
+        db.drop_all_sessions()
+        db.log(c.from_user.id, "new_password", None, "Пароль приложения изменён, все устройства отключены")
+        await c.message.edit_text(
+            f"🔑 Новый пароль приложения:\n\n<code>{pw}</code>\n\n"
+            f"Все телефоны вышли. Войдите заново: пароль → подтверждение здесь в Telegram → PIN.\n"
+            f"⚠️ Удалите это сообщение после входа.")
+        await journal("🔑 Пароль приложения изменён, все устройства отключены")
+        return await c.answer("Пароль изменён")
+    if act == "no":
+        await c.message.edit_text("Отменено.")
+    await c.answer()
+
+
 # ======================= отчёты =======================
 PERIODS = {"today": "Сегодня", "7": "7 дней", "30": "30 дней", "all": "Всё время"}
 
@@ -1331,7 +1437,7 @@ async def fallback(m: Message, state: FSMContext):
 MENU_FUNCS.update({
     B_NEW: new_transfer, B_PENDING: m_pending, B_ALL: m_all, B_MINE: m_mine,
     B_SEARCH: m_search, B_CASH: m_cash, B_REPORT: m_report, B_USERS: m_users,
-    B_SETTLE: m_settle, B_SETTLE_ME: m_settle,
+    B_SETTLE: m_settle, B_SETTLE_ME: m_settle, B_APP: m_app,
 })
 
 

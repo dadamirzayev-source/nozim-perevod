@@ -1,0 +1,461 @@
+"""База данных бота переводов (SQLite). Без внешних зависимостей."""
+import random
+import sqlite3
+from datetime import datetime, timedelta, timezone
+
+ROLE_ADMIN = "admin"
+ROLE_SENDER = "sender"
+ROLE_CASHIER = "cashier"
+
+ST_PENDING = "pending"
+ST_ISSUED = "issued"
+ST_CANCELLED = "cancelled"
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+    tg_id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    role TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS transfers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    creator_id INTEGER NOT NULL,
+    sender_name TEXT NOT NULL,
+    sender_phone TEXT NOT NULL,
+    check_file_id TEXT,
+    amount_usd REAL NOT NULL DEFAULT 0,
+    amount_uzs INTEGER NOT NULL DEFAULT 0,
+    recipient_name TEXT NOT NULL,
+    recipient_phone TEXT NOT NULL,
+    code TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    issued_at TEXT,
+    issued_by INTEGER
+);
+CREATE TABLE IF NOT EXISTS comments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    transfer_id INTEGER NOT NULL,
+    author_id INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS reminders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    transfer_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    remind_at TEXT NOT NULL,
+    text TEXT NOT NULL,
+    sent INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS cash_ops (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    currency TEXT NOT NULL,
+    amount REAL NOT NULL,
+    transfer_id INTEGER,
+    user_id INTEGER NOT NULL,
+    note TEXT
+);
+CREATE TABLE IF NOT EXISTS audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    user_id INTEGER NOT NULL,
+    action TEXT NOT NULL,
+    transfer_id INTEGER,
+    details TEXT
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    token TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_tr_status ON transfers(status);
+CREATE INDEX IF NOT EXISTS ix_tr_creator ON transfers(creator_id);
+"""
+
+EDITABLE_FIELDS = {
+    "sender_name": "Имя отправителя",
+    "sender_phone": "Телефон отправителя",
+    "recipient_name": "Имя получателя",
+    "recipient_phone": "Телефон получателя",
+    "amount_usd": "Сумма USD",
+    "amount_uzs": "Сумма в сумах",
+}
+
+
+def now_utc() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def iso(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def parse_iso(s: str) -> datetime:
+    return datetime.strptime(s, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+
+
+class DB:
+    def __init__(self, path: str):
+        self.conn = sqlite3.connect(path)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA foreign_keys = ON")
+        self.conn.executescript(SCHEMA)
+        self.conn.commit()
+
+    # ---------- пользователи ----------
+    def upsert_user(self, tg_id: int, name: str, role: str):
+        self.conn.execute(
+            "INSERT INTO users(tg_id, name, role, active) VALUES(?,?,?,1) "
+            "ON CONFLICT(tg_id) DO UPDATE SET name=excluded.name, role=excluded.role, active=1",
+            (tg_id, name, role),
+        )
+        self.conn.commit()
+
+    def deactivate_user(self, tg_id: int) -> bool:
+        cur = self.conn.execute(
+            "UPDATE users SET active=0 WHERE tg_id=? AND role!=?", (tg_id, ROLE_ADMIN)
+        )
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    def get_user(self, tg_id: int):
+        return self.conn.execute(
+            "SELECT * FROM users WHERE tg_id=? AND active=1", (tg_id,)
+        ).fetchone()
+
+    def user_name(self, tg_id) -> str:
+        if tg_id is None:
+            return "—"
+        r = self.conn.execute("SELECT name FROM users WHERE tg_id=?", (tg_id,)).fetchone()
+        return r["name"] if r else str(tg_id)
+
+    def users(self, role=None, active_only=True):
+        q = "SELECT * FROM users WHERE 1=1"
+        args = []
+        if active_only:
+            q += " AND active=1"
+        if role:
+            q += " AND role=?"
+            args.append(role)
+        return self.conn.execute(q + " ORDER BY role, name", args).fetchall()
+
+    def creators(self):
+        """Все, кто может создавать переводы (НОЗИМ + отправители), включая бывших."""
+        return self.conn.execute(
+            "SELECT * FROM users WHERE role IN (?,?) ORDER BY role, name",
+            (ROLE_ADMIN, ROLE_SENDER),
+        ).fetchall()
+
+    # ---------- журнал ----------
+    def log(self, user_id: int, action: str, transfer_id=None, details: str = ""):
+        self.conn.execute(
+            "INSERT INTO audit(created_at,user_id,action,transfer_id,details) VALUES(?,?,?,?,?)",
+            (iso(now_utc()), user_id, action, transfer_id, details),
+        )
+        self.conn.commit()
+
+    def audit_for(self, transfer_id: int):
+        return self.conn.execute(
+            "SELECT * FROM audit WHERE transfer_id=? ORDER BY id", (transfer_id,)
+        ).fetchall()
+
+    # ---------- переводы ----------
+    def _new_code(self) -> str:
+        used = {
+            r["code"]
+            for r in self.conn.execute(
+                "SELECT code FROM transfers WHERE status=?", (ST_PENDING,)
+            )
+        }
+        for _ in range(1000):
+            c = f"{random.randint(0, 9999):04d}"
+            if c not in used:
+                return c
+        return f"{random.randint(0, 9999):04d}"
+
+    def create_transfer(self, creator_id, sender_name, sender_phone, check_file_id,
+                        amount_usd, amount_uzs, recipient_name, recipient_phone) -> int:
+        code = self._new_code()
+        cur = self.conn.execute(
+            "INSERT INTO transfers(created_at,creator_id,sender_name,sender_phone,check_file_id,"
+            "amount_usd,amount_uzs,recipient_name,recipient_phone,code,status) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (iso(now_utc()), creator_id, sender_name, sender_phone, check_file_id,
+             float(amount_usd), int(amount_uzs), recipient_name, recipient_phone, code, ST_PENDING),
+        )
+        self.conn.commit()
+        tid = cur.lastrowid
+        self.log(creator_id, "create", tid,
+                 f"USD {amount_usd}, сум {amount_uzs}, получатель {recipient_name}")
+        return tid
+
+    def get_transfer(self, tid: int):
+        return self.conn.execute("SELECT * FROM transfers WHERE id=?", (tid,)).fetchone()
+
+    def list_transfers(self, status=None, creator_id=None, limit=20, offset=0):
+        q = "SELECT * FROM transfers WHERE 1=1"
+        args = []
+        if status:
+            q += " AND status=?"
+            args.append(status)
+        if creator_id:
+            q += " AND creator_id=?"
+            args.append(creator_id)
+        q += " ORDER BY id DESC LIMIT ? OFFSET ?"
+        args += [limit, offset]
+        return self.conn.execute(q, args).fetchall()
+
+    def count_transfers(self, status=None, creator_id=None) -> int:
+        q = "SELECT COUNT(*) c FROM transfers WHERE 1=1"
+        args = []
+        if status:
+            q += " AND status=?"
+            args.append(status)
+        if creator_id:
+            q += " AND creator_id=?"
+            args.append(creator_id)
+        return self.conn.execute(q, args).fetchone()["c"]
+
+    def search(self, text: str, creator_id=None, limit=20):
+        t = text.strip()
+        digits = "".join(ch for ch in t if ch.isdigit())
+        conds, args = [], []
+        if t.lstrip("№#").isdigit():
+            conds.append("id=?")
+            args.append(int(t.lstrip("№#")))
+        if len(digits) == 4:
+            conds.append("code=?")
+            args.append(digits)
+        if len(digits) >= 4:
+            conds.append("REPLACE(REPLACE(REPLACE(recipient_phone,' ',''),'-',''),'+','') LIKE ?")
+            args.append(f"%{digits}%")
+            conds.append("REPLACE(REPLACE(REPLACE(sender_phone,' ',''),'-',''),'+','') LIKE ?")
+            args.append(f"%{digits}%")
+        conds.append("recipient_name LIKE ?")
+        args.append(f"%{t}%")
+        conds.append("sender_name LIKE ?")
+        args.append(f"%{t}%")
+        q = "SELECT * FROM transfers WHERE (" + " OR ".join(conds) + ")"
+        if creator_id:
+            q += " AND creator_id=?"
+            args.append(creator_id)
+        q += " ORDER BY id DESC LIMIT ?"
+        args.append(limit)
+        return self.conn.execute(q, args).fetchall()
+
+    def update_field(self, tid: int, field: str, value, user_id: int):
+        if field not in EDITABLE_FIELDS and field not in ("check_file_id",):
+            raise ValueError("Недопустимое поле")
+        t = self.get_transfer(tid)
+        if field in ("amount_usd", "amount_uzs") and t["status"] == ST_ISSUED:
+            raise ValueError("Нельзя менять сумму выданного перевода. Сначала отмените выдачу.")
+        old = t[field]
+        self.conn.execute(f"UPDATE transfers SET {field}=? WHERE id=?", (value, tid))
+        self.conn.commit()
+        shown_old = "фото" if field == "check_file_id" else old
+        shown_new = "новое фото" if field == "check_file_id" else value
+        self.log(user_id, "edit", tid, f"{EDITABLE_FIELDS.get(field, 'Чек')}: {shown_old} → {shown_new}")
+
+    def regenerate_code(self, tid: int, user_id: int) -> str:
+        code = self._new_code()
+        self.conn.execute("UPDATE transfers SET code=? WHERE id=?", (code, tid))
+        self.conn.commit()
+        self.log(user_id, "new_code", tid, "Сгенерирован новый код")
+        return code
+
+    # ---------- касса ----------
+    def balance(self) -> dict:
+        res = {"USD": 0.0, "UZS": 0.0}
+        for r in self.conn.execute(
+            "SELECT currency, COALESCE(SUM(amount),0) s FROM cash_ops GROUP BY currency"
+        ):
+            res[r["currency"]] = r["s"]
+        return res
+
+    def cash_op(self, kind: str, currency: str, amount: float, user_id: int,
+                note: str = "", transfer_id=None, commit=True):
+        self.conn.execute(
+            "INSERT INTO cash_ops(created_at,kind,currency,amount,transfer_id,user_id,note) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (iso(now_utc()), kind, currency, amount, transfer_id, user_id, note),
+        )
+        if commit:
+            self.conn.commit()
+
+    def deposit(self, currency, amount, user_id, note=""):
+        self.cash_op("deposit", currency, abs(amount), user_id, note)
+        self.log(user_id, "deposit", None, f"+{amount} {currency} {note}")
+
+    def withdraw(self, currency, amount, user_id, note=""):
+        self.cash_op("withdraw", currency, -abs(amount), user_id, note)
+        self.log(user_id, "withdraw", None, f"-{amount} {currency} {note}")
+
+    def cash_history(self, limit=30):
+        return self.conn.execute(
+            "SELECT * FROM cash_ops ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
+
+    def issue(self, tid: int, user_id: int):
+        """Выдать перевод. Возвращает (ok, сообщение об ошибке)."""
+        t = self.get_transfer(tid)
+        if not t:
+            return False, "Перевод не найден."
+        if t["status"] != ST_PENDING:
+            return False, "Этот перевод уже не в статусе «не выдан»."
+        bal = self.balance()
+        short = []
+        if t["amount_usd"] > bal["USD"] + 1e-9:
+            short.append(f"USD: нужно {t['amount_usd']}, в кассе {bal['USD']}")
+        if t["amount_uzs"] > bal["UZS"] + 1e-9:
+            short.append(f"сум: нужно {t['amount_uzs']}, в кассе {bal['UZS']}")
+        if short:
+            return False, "В кассе не хватает денег.\n" + "\n".join(short)
+        if t["amount_usd"]:
+            self.cash_op("issue", "USD", -t["amount_usd"], user_id, "", tid, commit=False)
+        if t["amount_uzs"]:
+            self.cash_op("issue", "UZS", -t["amount_uzs"], user_id, "", tid, commit=False)
+        self.conn.execute(
+            "UPDATE transfers SET status=?, issued_at=?, issued_by=? WHERE id=?",
+            (ST_ISSUED, iso(now_utc()), user_id, tid),
+        )
+        self.conn.commit()
+        self.log(user_id, "issue", tid, "Выдан")
+        return True, ""
+
+    def undo_issue(self, tid: int, user_id: int):
+        t = self.get_transfer(tid)
+        if not t or t["status"] != ST_ISSUED:
+            return False
+        if t["amount_usd"]:
+            self.cash_op("reversal", "USD", t["amount_usd"], user_id, "Отмена выдачи", tid, commit=False)
+        if t["amount_uzs"]:
+            self.cash_op("reversal", "UZS", t["amount_uzs"], user_id, "Отмена выдачи", tid, commit=False)
+        self.conn.execute(
+            "UPDATE transfers SET status=?, issued_at=NULL, issued_by=NULL WHERE id=?",
+            (ST_PENDING, tid),
+        )
+        self.conn.commit()
+        self.log(user_id, "undo_issue", tid, "Выдача отменена, деньги возвращены в кассу")
+        return True
+
+    def cancel(self, tid: int, user_id: int):
+        t = self.get_transfer(tid)
+        if not t or t["status"] != ST_PENDING:
+            return False
+        self.conn.execute("UPDATE transfers SET status=? WHERE id=?", (ST_CANCELLED, tid))
+        self.conn.commit()
+        self.log(user_id, "cancel", tid, "Перевод отменён")
+        return True
+
+    def restore(self, tid: int, user_id: int):
+        t = self.get_transfer(tid)
+        if not t or t["status"] != ST_CANCELLED:
+            return False
+        self.conn.execute("UPDATE transfers SET status=? WHERE id=?", (ST_PENDING, tid))
+        self.conn.commit()
+        self.log(user_id, "restore", tid, "Перевод восстановлен")
+        return True
+
+    def delete(self, tid: int, user_id: int):
+        t = self.get_transfer(tid)
+        if not t or t["status"] == ST_ISSUED:
+            return False
+        self.conn.execute("DELETE FROM comments WHERE transfer_id=?", (tid,))
+        self.conn.execute("DELETE FROM reminders WHERE transfer_id=?", (tid,))
+        self.conn.execute("DELETE FROM transfers WHERE id=?", (tid,))
+        self.conn.commit()
+        self.log(user_id, "delete", tid,
+                 f"Удалён: {t['sender_name']} → {t['recipient_name']}, USD {t['amount_usd']}, сум {t['amount_uzs']}")
+        return True
+
+    # ---------- комментарии и напоминания ----------
+    def add_comment(self, tid, user_id, text):
+        self.conn.execute(
+            "INSERT INTO comments(transfer_id,author_id,text,created_at) VALUES(?,?,?,?)",
+            (tid, user_id, text, iso(now_utc())),
+        )
+        self.conn.commit()
+        self.log(user_id, "comment", tid, text[:200])
+
+    def comments(self, tid):
+        return self.conn.execute(
+            "SELECT * FROM comments WHERE transfer_id=? ORDER BY id", (tid,)
+        ).fetchall()
+
+    def comment_count(self, tid) -> int:
+        return self.conn.execute(
+            "SELECT COUNT(*) c FROM comments WHERE transfer_id=?", (tid,)
+        ).fetchone()["c"]
+
+    def add_reminder(self, tid, user_id, when_utc: datetime, text):
+        self.conn.execute(
+            "INSERT INTO reminders(transfer_id,user_id,remind_at,text) VALUES(?,?,?,?)",
+            (tid, user_id, iso(when_utc), text),
+        )
+        self.conn.commit()
+        self.log(user_id, "reminder", tid, f"{iso(when_utc)} UTC: {text[:150]}")
+
+    def due_reminders(self):
+        return self.conn.execute(
+            "SELECT * FROM reminders WHERE sent=0 AND remind_at<=?", (iso(now_utc()),)
+        ).fetchall()
+
+    def mark_reminder_sent(self, rid):
+        self.conn.execute("UPDATE reminders SET sent=1 WHERE id=?", (rid,))
+        self.conn.commit()
+
+    def reminders_for(self, tid):
+        return self.conn.execute(
+            "SELECT * FROM reminders WHERE transfer_id=? AND sent=0 ORDER BY remind_at", (tid,)
+        ).fetchall()
+
+    # ---------- сессии веб-панели ----------
+    def new_session(self, days=30) -> str:
+        import secrets
+        token = secrets.token_urlsafe(32)
+        self.conn.execute("INSERT INTO sessions(token,created_at,expires_at) VALUES(?,?,?)",
+                          (token, iso(now_utc()), iso(now_utc() + timedelta(days=days))))
+        self.conn.commit()
+        return token
+
+    def check_session(self, token) -> bool:
+        if not token:
+            return False
+        r = self.conn.execute("SELECT expires_at FROM sessions WHERE token=?", (token,)).fetchone()
+        return bool(r) and parse_iso(r["expires_at"]) > now_utc()
+
+    def drop_session(self, token):
+        self.conn.execute("DELETE FROM sessions WHERE token=?", (token,))
+        self.conn.commit()
+
+    # ---------- отчёты ----------
+    def stats(self, since_utc: datetime | None = None, creator_id=None) -> dict:
+        """Статистика: создано за период, выдано за период, не выдано сейчас."""
+        def agg(where, args):
+            q = ("SELECT COUNT(*) n, COALESCE(SUM(amount_usd),0) usd, COALESCE(SUM(amount_uzs),0) uzs "
+                 "FROM transfers WHERE " + where)
+            if creator_id:
+                q += " AND creator_id=?"
+                args = list(args) + [creator_id]
+            r = self.conn.execute(q, args).fetchone()
+            return {"n": r["n"], "usd": r["usd"], "uzs": r["uzs"]}
+
+        since = iso(since_utc) if since_utc else "0000-00-00 00:00:00"
+        return {
+            "created": agg("created_at>=? AND status!=?", (since, ST_CANCELLED)),
+            "issued": agg("status=? AND issued_at>=?", (ST_ISSUED, since)),
+            "pending": agg("status=?", (ST_PENDING,)),
+            "cancelled": agg("status=? AND created_at>=?", (ST_CANCELLED, since)),
+        }
+
+    def all_transfers(self, creator_id=None):
+        q = "SELECT * FROM transfers"
+        args = []
+        if creator_id:
+            q += " WHERE creator_id=?"
+            args.append(creator_id)
+        return self.conn.execute(q + " ORDER BY id", args).fetchall()

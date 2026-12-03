@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0f3d3e">
+<title>НОЗИМ · Переводы</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/static/icons/icon-192.png">
+<link rel="apple-touch-icon" href="/static/icons/icon-192.png">
+<style>
+:root{
+  --bg:#f3f1ec; --card:#fff; --ink:#1b1f1e; --muted:#6b726f; --line:#e3e0d8;
+  --brand:#0f3d3e; --brand2:#1f6f66; --gold:#c9a227;
+  --ok:#1f7a4d; --okbg:#e3f3ea; --warn:#9a6700; --warnbg:#fff4d6; --bad:#b42318; --badbg:#fde7e5;
+  --r:14px; --sh:0 1px 2px rgba(0,0,0,.05),0 4px 14px rgba(0,0,0,.05);
+}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;-webkit-tap-highlight-color:transparent}
+button,input,select,textarea{font:inherit;color:inherit}
+header{position:sticky;top:0;z-index:5;background:var(--brand);color:#fff;padding:calc(env(safe-area-inset-top) + 12px) 16px 12px;display:flex;align-items:center;gap:10px}
+header h1{font-size:17px;margin:0;flex:1;letter-spacing:.2px}
+header .sub{font-size:12px;opacity:.75}
+main{padding:14px 14px calc(90px + env(safe-area-inset-bottom));max-width:860px;margin:0 auto}
+nav{position:fixed;bottom:0;left:0;right:0;z-index:6;background:#fff;border-top:1px solid var(--line);display:flex;padding-bottom:env(safe-area-inset-bottom)}
+nav button{flex:1;border:0;background:none;padding:8px 2px 9px;font-size:11px;color:var(--muted);display:flex;flex-direction:column;align-items:center;gap:2px}
+nav button .i{font-size:20px;line-height:1}
+nav button.on{color:var(--brand);font-weight:600}
+nav button.plus .i{font-size:28px;font-weight:300;background:var(--brand);color:#fff;width:42px;height:42px;border-radius:50%;display:grid;place-items:center;margin-top:-18px;box-shadow:0 4px 12px rgba(15,61,62,.35)}
+.card{background:var(--card);border-radius:var(--r);box-shadow:var(--sh);padding:14px;margin-bottom:12px}
+.h2{font-size:13px;text-transform:uppercase;letter-spacing:.6px;color:var(--muted);margin:18px 4px 8px;font-weight:600}
+.kpis{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.kpi{background:var(--card);border-radius:var(--r);box-shadow:var(--sh);padding:12px 14px}
+.kpi .l{font-size:12px;color:var(--muted)}
+.kpi .v{font-size:22px;font-weight:700;font-variant-numeric:tabular-nums;margin-top:2px}
+.kpi.dark{background:var(--brand);color:#fff}.kpi.dark .l{color:rgba(255,255,255,.7)}
+.kpi.span{grid-column:1/-1}
+.alert{background:var(--badbg);color:var(--bad);border-radius:10px;padding:10px 12px;margin:10px 0;font-weight:600}
+.row{display:flex;align-items:center;gap:10px}
+.sp{flex:1}
+.muted{color:var(--muted)} .small{font-size:12.5px}
+.num{font-variant-numeric:tabular-nums}
+.chips{display:flex;gap:6px;overflow-x:auto;padding:2px 0 8px;scrollbar-width:none}
+.chip{border:1px solid var(--line);background:#fff;border-radius:99px;padding:6px 12px;white-space:nowrap;font-size:13.5px}
+.chip.on{background:var(--brand);border-color:var(--brand);color:#fff}
+.search{width:100%;border:1px solid var(--line);background:#fff;border-radius:12px;padding:11px 12px;margin-bottom:8px}
+.tr{background:#fff;border-radius:var(--r);box-shadow:var(--sh);padding:12px 14px;margin-bottom:8px;display:flex;gap:12px;align-items:center;cursor:pointer}
+.tr .no{font-size:12px;color:var(--muted)}
+.tr .name{font-weight:600}
+.tr .amt{font-weight:700;text-align:right;white-space:nowrap}
+.badge{display:inline-block;border-radius:99px;padding:2px 8px;font-size:11.5px;font-weight:600}
+.b-pending{background:var(--warnbg);color:var(--warn)} .b-issued{background:var(--okbg);color:var(--ok)} .b-cancelled{background:var(--badbg);color:var(--bad)}
+.btn{border:0;border-radius:12px;padding:12px 14px;font-weight:600;background:var(--brand);color:#fff;cursor:pointer}
+.btn.sec{background:#e9e6de;color:var(--ink)} .btn.ok{background:var(--ok)} .btn.bad{background:var(--bad)} .btn.ghost{background:none;color:var(--brand);padding:8px}
+.btn:disabled{opacity:.5}
+.btns{display:flex;flex-wrap:wrap;gap:8px}
+.btns .btn{flex:1 1 140px}
+label{display:block;font-size:12.5px;color:var(--muted);margin:10px 2px 4px}
+input,select,textarea{width:100%;border:1px solid var(--line);background:#fff;border-radius:12px;padding:11px 12px}
+textarea{min-height:70px;resize:vertical}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.sheet{position:fixed;inset:0;z-index:20;background:rgba(10,20,20,.45);display:flex;align-items:flex-end;justify-content:center}
+.sheet .in{background:var(--bg);width:100%;max-width:860px;max-height:94vh;overflow:auto;border-radius:18px 18px 0 0;padding:16px 14px calc(20px + env(safe-area-inset-bottom))}
+.code{font-size:34px;font-weight:800;letter-spacing:8px;color:var(--brand);font-variant-numeric:tabular-nums}
+.kv{display:grid;grid-template-columns:auto 1fr;gap:6px 14px;font-size:14.5px}
+.kv div:nth-child(odd){color:var(--muted)}
+.cm{border-left:3px solid var(--gold);padding:4px 0 4px 10px;margin:8px 0}
+.hist{font-size:12.5px;color:var(--muted);border-bottom:1px dashed var(--line);padding:6px 0}
+.check{max-width:100%;border-radius:10px;display:block;margin-top:8px}
+table{width:100%;border-collapse:collapse;font-size:14px}
+td,th{padding:7px 4px;border-bottom:1px solid var(--line);text-align:left}
+th{font-size:12px;color:var(--muted);font-weight:600}
+td.r,th.r{text-align:right}
+.toast{position:fixed;left:50%;bottom:calc(84px + env(safe-area-inset-bottom));transform:translateX(-50%);background:#1b1f1e;color:#fff;padding:10px 16px;border-radius:12px;z-index:50;max-width:90vw;font-size:14px}
+.toast.err{background:var(--bad)}
+.login{min-height:100vh;display:grid;place-items:center;padding:20px;background:var(--brand)}
+.login .card{width:100%;max-width:360px;padding:24px}
+.login h2{margin:0 0 4px;color:var(--brand)}
+.empty{text-align:center;color:var(--muted);padding:30px 0}
+.pos{color:var(--ok)} .neg{color:var(--bad)}
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script>
+"use strict";
+const $ = (s, el=document) => el.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const fmt = x => { x = Number(x||0); return (Math.abs(x-Math.round(x))<1e-9 ? Math.round(x) : x.toFixed(2)).toLocaleString("ru-RU").replace(/,/g," ").replace(/ /g," "); };
+const n = x => { x=Number(x||0); const s = Math.abs(x-Math.round(x))<1e-9 ? Math.round(x).toString() : x.toFixed(2); const [a,b]=s.split("."); return a.replace(/\B(?=(\d{3})+(?!\d))/g," ")+(b?"."+b:""); };
+const usd = x => "$" + n(x), uzs = x => n(x) + " сум";
+const money = (u, z) => [u ? usd(u) : "", z ? uzs(z) : ""].filter(Boolean).join(" + ") || "0";
+const dt = s => s ? new Date(s).toLocaleString("ru-RU", {day:"2-digit", month:"2-digit", year:"numeric", hour:"2-digit", minute:"2-digit", timeZone:"Asia/Tashkent"}) : "—";
+const ST = {pending:"⏳ Не выдан", issued:"✅ Выдан", cancelled:"❌ Отменён"};
+const ACT = {create:"создал", issue:"выдал", undo_issue:"отменил выдачу", cancel:"отменил", restore:"восстановил", edit:"изменил", comment:"комментарий", reminder:"напоминание", new_code:"новый код"};
+
+let META = null, TAB = "home";
+const S = {status:"pending", q:"", creator:"", offset:0, period:"today"};
+
+function toast(msg, err) {
+  const t = document.createElement("div"); t.className = "toast" + (err ? " err" : ""); t.textContent = msg;
+  document.body.appendChild(t); setTimeout(() => t.remove(), err ? 4000 : 2200);
+}
+
+async function api(path, opt = {}) {
+  const o = {credentials: "same-origin", ...opt};
+  if (o.json) { o.method = o.method || "POST"; o.headers = {"Content-Type": "application/json"}; o.body = JSON.stringify(o.json); delete o.json; }
+  const r = await fetch(path, o);
+  if (r.status === 401) { showLogin(); throw new Error("auth"); }
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) { toast(d.error || "Ошибка " + r.status, true); throw new Error(d.error); }
+  return d;
+}
+
+/* ---------- вход ---------- */
+function showLogin() {
+  $("#app").innerHTML = `<div class="login"><form class="card" id="lf">
+    <h2>НОЗИМ</h2><div class="muted small">Панель управления переводами</div>
+    <label>Пароль</label><input type="password" id="pw" autocomplete="current-password" required>
+    <button class="btn" style="width:100%;margin-top:14px">Войти</button></form></div>`;
+  $("#lf").onsubmit = async e => {
+    e.preventDefault();
+    try { await api("/api/login", {json: {password: $("#pw").value}}); boot(); } catch (_) {}
+  };
+}
+
+/* ---------- каркас ---------- */
+const TABS = [["home","🏠","Главная"],["list","📋","Переводы"],["new","+","Новый"],["cash","💰","Касса"],["more","☰","Ещё"]];
+function shell() {
+  $("#app").innerHTML = `<header><div style="flex:1"><h1>НОЗИМ · Переводы</h1><div class="sub" id="hsub"></div></div>
+    <button class="btn ghost" style="color:#fff" onclick="render()">⟳</button></header>
+    <main id="view"></main>
+    <nav>${TABS.map(([k,i,l]) => `<button data-t="${k}" class="${k==="new"?"plus":""}"><span class="i">${i}</span>${l}</button>`).join("")}</nav>`;
+  document.querySelectorAll("nav button").forEach(b => b.onclick = () => go(b.dataset.t));
+}
+function go(t) { TAB = t; S.offset = 0; render(); window.scrollTo(0,0); }
+async function render() {
+  document.querySelectorAll("nav button").forEach(b => b.classList.toggle("on", b.dataset.t === TAB));
+  const v = $("#view");
+  try { await ({home, list, new: newForm, cash, more})[TAB](v); } catch (e) { if (e.message !== "auth") console.error(e); }
+}
+async function boot() {
+  try { META = await api("/api/meta"); } catch (_) { return; }
+  shell(); render();
+}
+
+/* ---------- главная ---------- */
+function statBlock(s) {
+  return `<table><tr><th></th><th class="r">шт</th><th class="r">сумма</th></tr>
+    <tr><td>Создано</td><td class="r num">${s.created.n}</td><td class="r num">${money(s.created.usd, s.created.uzs)}</td></tr>
+    <tr><td>Выдано</td><td class="r num">${s.issued.n}</td><td class="r num">${money(s.issued.usd, s.issued.uzs)}</td></tr>
+    <tr><td><b>Не выдано сейчас</b></td><td class="r num"><b>${s.pending.n}</b></td><td class="r num"><b>${money(s.pending.usd, s.pending.uzs)}</b></td></tr></table>`;
+}
+function cashKpis(c) {
+  const short = c.rest_usd < 0 || c.rest_uzs < 0;
+  return `<div class="kpis">
+    <div class="kpi dark"><div class="l">Касса USD</div><div class="v">${usd(c.usd)}</div></div>
+    <div class="kpi dark"><div class="l">Касса сум</div><div class="v">${n(c.uzs)}</div></div>
+    <div class="kpi span"><div class="l">Не выдано: ${c.pending.n} шт</div><div class="v">${money(c.pending.usd, c.pending.uzs)}</div></div>
+    <div class="kpi"><div class="l">Останется USD</div><div class="v ${c.rest_usd<0?"neg":""}">${usd(c.rest_usd)}</div></div>
+    <div class="kpi"><div class="l">Останется сум</div><div class="v ${c.rest_uzs<0?"neg":""}">${n(c.rest_uzs)}</div></div>
+  </div>${short ? `<div class="alert">⚠️ Денег в кассе не хватит на все невыданные переводы</div>` : ""}`;
+}
+async function home(v) {
+  const r = await api("/api/report?period=" + S.period);
+  $("#hsub").textContent = "Здравствуйте, " + META.admin_name;
+  const P = [["today","Сегодня"],["7","7 дней"],["30","30 дней"],["all","Всё время"]];
+  v.innerHTML = cashKpis(r.cash) +
+    `<div class="h2">Отчёт</div><div class="chips">${P.map(([k,l]) => `<button class="chip ${S.period===k?"on":""}" data-p="${k}">${l}</button>`).join("")}</div>` +
+    r.creators.map(c => `<div class="card"><div class="row"><b>👤 ${esc(c.name)}</b><span class="sp"></span><span class="muted small">${esc(c.role)}</span></div>${statBlock(c)}
+      <button class="btn ghost small" onclick="S.creator='${c.id}';S.status='all';go('list')">Переводы →</button></div>`).join("") +
+    `<div class="card"><b>Σ Итого</b>${statBlock(r.total)}</div>
+     <a class="btn sec" style="display:block;text-align:center;text-decoration:none" href="/api/export.csv">📥 Выгрузить всё в Excel (CSV)</a>`;
+  v.querySelectorAll("[data-p]").forEach(b => b.onclick = () => { S.period = b.dataset.p; render(); });
+}
+
+/* ---------- список ---------- */
+async function list(v) {
+  const qs = new URLSearchParams({status: S.status, q: S.q, creator: S.creator, offset: S.offset});
+  const d = await api("/api/transfers?" + qs);
+  const F = {pending:"⏳ Невыданные", issued:"✅ Выданные", cancelled:"❌ Отменённые", all:"Все"};
+  $("#hsub").textContent = "Найдено: " + d.total;
+  v.innerHTML = `<input class="search" id="q" placeholder="🔎 Номер, код, телефон или имя" value="${esc(S.q)}">
+    <div class="chips">${Object.entries(F).map(([k,l]) => `<button class="chip ${S.status===k?"on":""}" data-s="${k}">${l}</button>`).join("")}</div>
+    <div class="chips"><button class="chip ${!S.creator?"on":""}" data-c="">Все создатели</button>${META.creators.map(c => `<button class="chip ${String(S.creator)===String(c.id)?"on":""}" data-c="${c.id}">${esc(c.name)}</button>`).join("")}</div>
+    <div id="items">${d.items.length ? d.items.map(trRow).join("") : `<div class="empty">Пусто</div>`}</div>
+    <div class="btns">${S.offset>0?`<button class="btn sec" id="prev">⬅️ Назад</button>`:""}${!S.q && S.offset+50<d.total?`<button class="btn sec" id="next">Ещё ➡️</button>`:""}</div>`;
+  let tm; $("#q").oninput = e => { clearTimeout(tm); tm = setTimeout(() => { S.q = e.target.value.trim(); S.offset = 0; render().then(() => { const q=$("#q"); q.focus(); q.setSelectionRange(q.value.length,q.value.length); }); }, 350); };
+  v.querySelectorAll("[data-s]").forEach(b => b.onclick = () => { S.status = b.dataset.s; S.offset = 0; render(); });
+  v.querySelectorAll("[data-c]").forEach(b => b.onclick = () => { S.creator = b.dataset.c; S.offset = 0; render(); });
+  v.querySelectorAll(".tr").forEach(b => b.onclick = () => openT(b.dataset.id));
+  if ($("#prev")) $("#prev").onclick = () => { S.offset -= 50; render(); };
+  if ($("#next")) $("#next").onclick = () => { S.offset += 50; render(); };
+}
+function trRow(t) {
+  return `<div class="tr" data-id="${t.id}"><div class="sp">
+    <div class="no">№${t.id} · ${esc(t.creator)} · ${dt(t.created_at)}</div>
+    <div class="name">${esc(t.recipient_name)} <span class="muted small">${esc(t.recipient_phone)}</span></div>
+    <div class="small muted">от ${esc(t.sender_name)} · код <b class="num">${t.code}</b>${t.comments?` · 💬 ${t.comments}`:""}</div></div>
+    <div><div class="amt num">${esc(t.amount_text)}</div><div style="text-align:right;margin-top:4px"><span class="badge b-${t.status}">${ST[t.status]}</span></div></div></div>`;
+}
+
+/* ---------- карточка перевода ---------- */
+function sheet(html) {
+  closeSheet();
+  const s = document.createElement("div"); s.className = "sheet"; s.id = "sheet";
+  s.innerHTML = `<div class="in">${html}</div>`;
+  s.onclick = e => { if (e.target === s) closeSheet(); };
+  document.body.appendChild(s); document.body.style.overflow = "hidden";
+  return s;
+}
+function closeSheet() { const s = $("#sheet"); if (s) s.remove(); document.body.style.overflow = ""; }
+
+async function openT(id) {
+  const t = await api("/api/transfers/" + id);
+  const s = sheet(`
+    <div class="row"><b style="font-size:18px">Перевод №${t.id}</b><span class="sp"></span><span class="badge b-${t.status}">${ST[t.status]}</span><button class="btn ghost" onclick="closeSheet()">✕</button></div>
+    <div class="card" style="text-align:center;margin-top:10px"><div class="muted small">Секретный код</div><div class="code">${t.code}</div>
+      <div style="font-size:22px;font-weight:700;margin-top:6px" class="num">${esc(t.amount_text)}</div></div>
+    <div class="card kv">
+      <div>Получатель</div><div><b>${esc(t.recipient_name)}</b><br><a href="tel:${esc(t.recipient_phone)}">${esc(t.recipient_phone)}</a></div>
+      <div>Отправитель</div><div>${esc(t.sender_name)}<br><a href="tel:${esc(t.sender_phone)}">${esc(t.sender_phone)}</a></div>
+      <div>Создал</div><div>${esc(t.creator)}, ${dt(t.created_at)}</div>
+      ${t.status==="issued"?`<div>Выдал</div><div>${esc(t.issued_by)}, ${dt(t.issued_at)}</div>`:""}
+    </div>
+    <div class="btns" style="margin-bottom:12px">
+      ${t.status==="pending"?`<button class="btn ok" data-a="issue">✅ Выдано</button>`:""}
+      ${t.status==="pending"?`<button class="btn sec" data-a="cancel">❌ Отменить</button>`:""}
+      ${t.status==="issued"?`<button class="btn sec" data-a="undo">↩️ Отменить выдачу</button>`:""}
+      ${t.status==="cancelled"?`<button class="btn sec" data-a="restore">♻️ Восстановить</button>`:""}
+      <button class="btn sec" id="edit">✏️ Изменить</button>
+      <button class="btn sec" data-a="newcode">🔐 Новый код</button>
+      ${t.status!=="issued"?`<button class="btn bad" data-a="delete">🗑 Удалить</button>`:""}
+    </div>
+    <div class="card"><div class="row"><b>🧾 Чек</b><span class="sp"></span><label class="btn ghost" style="margin:0">${t.has_check?"Заменить":"Загрузить"}<input type="file" id="chk" accept="image/*,application/pdf" hidden></label></div>
+      ${t.has_check?`<a href="/api/transfers/${t.id}/check" target="_blank"><img class="check" src="/api/transfers/${t.id}/check" alt="Чек" onerror="this.replaceWith(Object.assign(document.createElement('span'),{textContent:'Открыть файл чека',className:'muted'}))"></a>`:`<div class="muted small">Чека нет</div>`}</div>
+    <div class="card"><b>💬 Комментарии</b>
+      ${t.comments_list.map(c => `<div class="cm"><div class="small muted">${esc(c.author)} · ${dt(c.at)}</div>${esc(c.text)}</div>`).join("") || `<div class="muted small">Пока нет</div>`}
+      <textarea id="ctext" placeholder="Ваш комментарий…"></textarea><button class="btn" id="csend" style="margin-top:8px;width:100%">Отправить</button></div>
+    <div class="card"><b>⏰ Напоминания</b>
+      ${t.reminders.map(r => `<div class="small" style="margin-top:6px">${dt(r.at)} — ${esc(r.text)} <span class="muted">(${esc(r.who)})</span></div>`).join("") || `<div class="muted small">Нет</div>`}
+      <div class="grid2"><div><label>Когда</label><input type="datetime-local" id="rwhen"></div><div><label>Текст</label><input id="rtext" placeholder="Проверить перевод"></div></div>
+      <button class="btn sec" id="rsend" style="margin-top:8px;width:100%">Поставить напоминание</button></div>
+    <div class="card"><b>📜 История</b>${t.history.map(a => `<div class="hist">${dt(a.at)} · <b>${esc(a.who)}</b> — ${ACT[a.action]||esc(a.action)}: ${esc(a.details)}</div>`).join("")}</div>`);
+
+  const Q = {issue:"Подтвердить выдачу?", cancel:"Отменить перевод?", undo:"Отменить выдачу? Деньги вернутся в кассу.", restore:"Восстановить перевод?", delete:"Удалить навсегда? Это не отменить.", newcode:"Сгенерировать новый код? Старый перестанет действовать."};
+  s.querySelectorAll("[data-a]").forEach(b => b.onclick = async () => {
+    const a = b.dataset.a; if (!confirm(Q[a])) return;
+    b.disabled = true;
+    try { await api(`/api/transfers/${t.id}/${a}`, {json: {}}); toast("Готово"); if (a === "delete") { closeSheet(); render(); } else { openT(t.id); render(); } }
+    catch (_) { b.disabled = false; }
+  });
+  $("#csend").onclick = async () => { const x = $("#ctext").value.trim(); if (!x) return; await api(`/api/transfers/${t.id}/comment`, {json: {text: x}}); toast("Комментарий добавлен"); openT(t.id); };
+  $("#rsend").onclick = async () => { const w = $("#rwhen").value; if (!w) return toast("Укажите дату и время", true); await api(`/api/transfers/${t.id}/reminder`, {json: {when: w, text: $("#rtext").value}}); toast("Напоминание придёт в Telegram"); openT(t.id); };
+  $("#chk").onchange = async e => { const f = e.target.files[0]; if (!f) return; const fd = new FormData(); fd.append("check", f); await api(`/api/transfers/${t.id}/check`, {method: "POST", body: fd}); toast("Чек загружен"); openT(t.id); };
+  $("#edit").onclick = () => editT(t);
+}
+
+function editT(t) {
+  const s = sheet(`<div class="row"><b style="font-size:18px">Изменить №${t.id}</b><span class="sp"></span><button class="btn ghost" onclick="openT(${t.id})">✕</button></div>
+    ${Object.entries(META.fields).map(([k,l]) => `<label>${esc(l)}</label><div class="row"><input data-f="${k}" value="${esc(t[k])}" ${k.startsWith("amount")?'inputmode="decimal"':""} ${k.startsWith("amount")&&t.status==="issued"?"disabled":""}><button class="btn sec" data-save="${k}" ${k.startsWith("amount")&&t.status==="issued"?"disabled":""}>OK</button></div>`).join("")}
+    ${t.status==="issued"?`<div class="muted small" style="margin-top:10px">Сумму выданного перевода менять нельзя. Сначала «Отменить выдачу».</div>`:""}`);
+  s.querySelectorAll("[data-save]").forEach(b => b.onclick = async () => {
+    const f = b.dataset.save, val = s.querySelector(`[data-f="${f}"]`).value;
+    await api(`/api/transfers/${t.id}/edit`, {json: {field: f, value: val}}); toast("Сохранено"); render();
+  });
+}
+
+/* ---------- новый перевод ---------- */
+async function newForm(v) {
+  $("#hsub").textContent = "Новый перевод";
+  v.innerHTML = `<form class="card" id="nf">
+    <b>👤 Отправитель</b>
+    <label>Имя</label><input name="sender_name" required>
+    <label>Телефон</label><input name="sender_phone" type="tel" required>
+    <label>Фото чека</label><input name="check" type="file" accept="image/*,application/pdf">
+    <b style="display:block;margin-top:16px">💵 Сумма выдачи</b>
+    <div class="grid2"><div><label>USD</label><input name="amount_usd" inputmode="decimal" placeholder="0"></div>
+    <div><label>Сум</label><input name="amount_uzs" inputmode="numeric" placeholder="0"></div></div>
+    <b style="display:block;margin-top:16px">🎯 Получатель</b>
+    <label>Имя</label><input name="recipient_name" required>
+    <label>Телефон</label><input name="recipient_phone" type="tel" required>
+    <label>Комментарий</label><textarea name="comment" placeholder="Необязательно"></textarea>
+    <button class="btn" style="width:100%;margin-top:14px" id="nsub">Создать перевод</button></form>`;
+  $("#nf").onsubmit = async e => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    if (!fd.get("check") || !fd.get("check").size) fd.delete("check");
+    $("#nsub").disabled = true;
+    try {
+      const t = await api("/api/transfers", {method: "POST", body: fd});
+      toast("Перевод №" + t.id + " создан. Код: " + t.code);
+      S.status = "pending"; TAB = "list"; await render(); openT(t.id);
+    } catch (_) { $("#nsub").disabled = false; }
+  };
+}
+
+/* ---------- касса ---------- */
+async function cash(v) {
+  const c = await api("/api/cash");
+  $("#hsub").textContent = "Касса";
+  v.innerHTML = cashKpis(c) + `<div class="card"><b>Операция</b>
+    <div class="grid2"><div><label>Тип</label><select id="ck"><option value="deposit">➕ Пополнить</option><option value="withdraw">➖ Изъять</option></select></div>
+    <div><label>Валюта</label><select id="cc"><option value="USD">USD</option><option value="UZS">Сум</option></select></div></div>
+    <label>Сумма</label><input id="ca" inputmode="decimal">
+    <label>Примечание</label><input id="cn" placeholder="например: депозит раздатчику">
+    <button class="btn" id="cgo" style="width:100%;margin-top:12px">Провести</button></div>
+    <div class="h2">История кассы</div><div class="card" style="padding:6px 12px"><table>
+    ${c.history.map(o => `<tr><td class="small">${dt(o.at)}<br><span class="muted">${esc(o.kind)}${o.transfer_id?` · №${o.transfer_id}`:""} · ${esc(o.who)}${o.note?` · ${esc(o.note)}`:""}</span></td>
+      <td class="r num ${o.amount>0?"pos":"neg"}"><b>${o.amount>0?"+":""}${o.currency==="USD"?usd(o.amount):uzs(o.amount)}</b></td></tr>`).join("") || `<tr><td class="empty">Пусто</td></tr>`}</table></div>`;
+  $("#cgo").onclick = async () => {
+    const kind = $("#ck").value, cur = $("#cc").value, amt = $("#ca").value;
+    if (!confirm(`${kind==="deposit"?"Пополнить":"Изъять"} ${amt} ${cur==="USD"?"USD":"сум"}?`)) return;
+    await api("/api/cash", {json: {kind, currency: cur, amount: amt, note: $("#cn").value}}); toast("Проведено"); render();
+  };
+}
+
+/* ---------- ещё: пользователи, выход ---------- */
+async function more(v) {
+  const us = await api("/api/users");
+  $("#hsub").textContent = "Пользователи и настройки";
+  const RN = {admin:"Админ", sender:"Отправитель", cashier:"Раздатчик"};
+  v.innerHTML = `<div class="h2">Пользователи</div><div class="card" style="padding:6px 12px"><table>
+    ${us.map(u => `<tr><td><b>${esc(u.name)}</b><br><span class="muted small">${RN[u.role]} · ${u.id}</span></td><td class="r">${u.role!=="admin"?`<button class="btn ghost" data-ed="${u.id}">✏️</button><button class="btn ghost" style="color:var(--bad)" data-rm="${u.id}">✕</button>`:""}</td></tr>`).join("")}</table></div>
+    <div class="card"><b>Добавить / изменить</b>
+      <label>Telegram ID (человек узнаёт его, написав боту /id)</label><input id="uid" inputmode="numeric">
+      <label>Имя</label><input id="uname" placeholder="Отправитель 1">
+      <label>Роль</label><select id="urole"><option value="sender">Отправитель</option><option value="cashier">Раздатчик</option></select>
+      <button class="btn" id="usave" style="width:100%;margin-top:12px">Сохранить</button></div>
+    <div class="btns"><a class="btn sec" style="text-align:center;text-decoration:none" href="/api/export.csv">📥 Excel (CSV)</a><button class="btn sec" id="out">🚪 Выйти</button></div>`;
+  v.querySelectorAll("[data-ed]").forEach(b => b.onclick = () => { const u = us.find(x => String(x.id) === b.dataset.ed); $("#uid").value = u.id; $("#uname").value = u.name; $("#urole").value = u.role; $("#uname").focus(); });
+  v.querySelectorAll("[data-rm]").forEach(b => b.onclick = async () => { if (!confirm("Отключить пользователя?")) return; await api("/api/users/" + b.dataset.rm, {method: "DELETE"}); toast("Отключён"); render(); });
+  $("#usave").onclick = async () => { await api("/api/users", {json: {id: $("#uid").value, name: $("#uname").value, role: $("#urole").value}}); toast("Сохранено"); META = await api("/api/meta"); render(); };
+  $("#out").onclick = async () => { await api("/api/logout", {json: {}}); showLogin(); };
+}
+
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
+boot();
+</script>
+</body>
+</html>

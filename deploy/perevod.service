@@ -1,0 +1,13 @@
+[Unit]
+Description=NOZIM perevod bot + panel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=/opt/nozim-perevod
+ExecStart=/opt/nozim-perevod/venv/bin/python bot.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

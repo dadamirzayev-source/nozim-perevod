@@ -1,0 +1,1042 @@
+"""Telegram-бот для учёта денежных переводов.
+
+Роли:
+  НОЗИМ (админ)  — может всё.
+  Отправитель    — создаёт переводы, видит свои, пишет комментарии и ставит напоминания.
+  Раздатчик      — видит невыданные переводы (с кодом), отмечает «Выдано», пишет комментарии.
+"""
+import asyncio
+import csv
+import html
+import io
+import logging
+import os
+import re
+import sys
+from datetime import datetime, timedelta, timezone
+
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.filters import Command, CommandStart
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import (BufferedInputFile, FSInputFile, CallbackQuery, InlineKeyboardButton,
+                           InlineKeyboardMarkup, KeyboardButton, Message,
+                           ReplyKeyboardMarkup)
+
+from db import (DB, EDITABLE_FIELDS, ROLE_ADMIN, ROLE_CASHIER, ROLE_SENDER,
+                ST_CANCELLED, ST_ISSUED, ST_PENDING, now_utc, parse_iso)
+
+
+from common import *  # noqa: F401,F403  (настройки и форматирование)
+from common import export_csv
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+db = DB(DB_PATH)
+router = Router()
+bot: Bot  # создаётся в main()
+
+h = html.escape
+
+
+# ======================= доступ =======================
+def me(user_id):
+    return db.get_user(user_id)
+
+
+def can_view(u, t) -> bool:
+    if not u or not t:
+        return False
+    if u["role"] in (ROLE_ADMIN, ROLE_CASHIER):
+        return True
+    return t["creator_id"] == u["tg_id"]
+
+
+def is_admin(u) -> bool:
+    return bool(u) and u["role"] == ROLE_ADMIN
+
+
+# ======================= клавиатуры =======================
+B_NEW = "➕ Новый перевод"
+B_PENDING = "⏳ Невыданные"
+B_ALL = "📋 Все переводы"
+B_MINE = "📋 Мои переводы"
+B_SEARCH = "🔎 Поиск"
+B_CASH = "💰 Касса"
+B_REPORT = "📊 Отчёт"
+B_USERS = "👥 Пользователи"
+B_CANCEL = "🚫 Отмена"
+B_SKIP = "Пропустить"
+MENU_BUTTONS = {B_NEW, B_PENDING, B_ALL, B_MINE, B_SEARCH, B_CASH, B_REPORT, B_USERS}
+
+
+def menu_kb(u):
+    r = u["role"]
+    if r == ROLE_ADMIN:
+        rows = [[B_NEW, B_PENDING], [B_ALL, B_SEARCH], [B_CASH, B_REPORT], [B_USERS]]
+    elif r == ROLE_SENDER:
+        rows = [[B_NEW, B_MINE], [B_PENDING, B_SEARCH], [B_REPORT]]
+    else:
+        rows = [[B_PENDING, B_SEARCH], [B_CASH]]
+    return ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text=x) for x in row] for row in rows], resize_keyboard=True)
+
+
+def input_kb(*extra):
+    rows = [[KeyboardButton(text=x)] for x in extra] + [[KeyboardButton(text=B_CANCEL)]]
+    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
+
+
+def ib(text, data):
+    return InlineKeyboardButton(text=text, callback_data=data)
+
+
+def card_text(t) -> str:
+    lines = [
+        f"📄 <b>Перевод №{t['id']}</b> — {STATUS[t['status']]}",
+        f"🔐 Код: <b><code>{t['code']}</code></b>",
+        f"💵 Сумма: <b>{money(t['amount_usd'], t['amount_uzs'])}</b>",
+        "",
+        f"👤 Отправитель: {h(t['sender_name'])}, {h(t['sender_phone'])}",
+        f"🎯 Получатель: <b>{h(t['recipient_name'])}</b>, {h(t['recipient_phone'])}",
+        "",
+        f"✍️ Создал: {h(db.user_name(t['creator_id']))}, {local(t['created_at'])}",
+    ]
+    if t["status"] == ST_ISSUED:
+        lines.append(f"✅ Выдал: {h(db.user_name(t['issued_by']))}, {local(t['issued_at'])}")
+    lines.append(f"🧾 Чек: {'есть' if t['check_file_id'] else 'нет'}")
+    cc = db.comment_count(t["id"])
+    if cc:
+        last = db.comments(t["id"])[-1]
+        lines.append(f"💬 Комментариев: {cc}. Последний ({h(db.user_name(last['author_id']))}): "
+                     f"<i>{h(last['text'][:120])}</i>")
+    rems = db.reminders_for(t["id"])
+    if rems:
+        lines.append(f"⏰ Напоминаний: {len(rems)} (ближайшее {local(rems[0]['remind_at'])})")
+    return "\n".join(lines)
+
+
+def card_kb(t, u):
+    tid, st = t["id"], t["status"]
+    rows = []
+    if st == ST_PENDING and u["role"] in (ROLE_ADMIN, ROLE_CASHIER):
+        rows.append([ib("✅ Выдано", f"iss:{tid}")])
+    rows.append([ib(f"💬 Комментарии ({db.comment_count(tid)})", f"coms:{tid}"),
+                 ib("✍️ Написать", f"com:{tid}")])
+    second = [ib("⏰ Напоминание", f"rem:{tid}")]
+    if t["check_file_id"]:
+        second.append(ib("🧾 Чек", f"chk:{tid}"))
+    rows.append(second)
+    if is_admin(u):
+        rows.append([ib("✏️ Изменить", f"edit:{tid}"), ib("📜 История", f"hist:{tid}")])
+        if st == ST_PENDING:
+            rows.append([ib("❌ Отменить перевод", f"cnl:{tid}"), ib("🗑 Удалить", f"del:{tid}")])
+        elif st == ST_ISSUED:
+            rows.append([ib("↩️ Отменить выдачу", f"undo:{tid}")])
+        else:
+            rows.append([ib("♻️ Восстановить", f"rst:{tid}"), ib("🗑 Удалить", f"del:{tid}")])
+    rows.append([ib("🔄 Обновить", f"tb:{tid}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def list_kb(rows, kind, offset, total):
+    kb = [[ib(f"{STATUS_ICON[t['status']]} №{t['id']} · {t['recipient_name'][:18]} · "
+              f"{money(t['amount_usd'], t['amount_uzs'])}", f"t:{t['id']}")] for t in rows]
+    nav = []
+    if offset > 0:
+        nav.append(ib("⬅️ Назад", f"ls:{kind}:{max(0, offset - PAGE)}"))
+    if offset + PAGE < total:
+        nav.append(ib("Вперёд ➡️", f"ls:{kind}:{offset + PAGE}"))
+    if nav:
+        kb.append(nav)
+    return InlineKeyboardMarkup(inline_keyboard=kb)
+
+
+# ======================= уведомления =======================
+async def send(chat_id, text, kb=None):
+    try:
+        await bot.send_message(chat_id, text, reply_markup=kb)
+    except Exception as e:  # пользователь не запускал бота, заблокировал и т.п.
+        logging.warning("Не удалось отправить %s: %s", chat_id, e)
+
+
+async def notify(user_ids, text, tid=None, exclude=None):
+    kb = InlineKeyboardMarkup(inline_keyboard=[[ib("Открыть", f"t:{tid}")]]) if tid else None
+    for uid in set(user_ids):
+        if uid and uid != exclude:
+            await send(uid, text, kb)
+
+
+async def journal(text):
+    """Пишет событие в канал-журнал (без секретного кода)."""
+    if LOG_CHANNEL_ID:
+        await send(LOG_CHANNEL_ID, text)
+
+
+def cashier_ids():
+    return [u["tg_id"] for u in db.users(ROLE_CASHIER)]
+
+
+def short(t):
+    return (f"№{t['id']}: {h(t['sender_name'])} → <b>{h(t['recipient_name'])}</b>, "
+            f"{money(t['amount_usd'], t['amount_uzs'])}")
+
+
+# ======================= общие команды =======================
+@router.message(CommandStart())
+@router.message(Command("menu"))
+async def start(m: Message, state: FSMContext):
+    await state.clear()
+    u = me(m.from_user.id)
+    if not u:
+        await m.answer(f"Вы не зарегистрированы.\nВаш ID: <code>{m.from_user.id}</code>\n"
+                       f"Отправьте этот номер {h(ADMIN_NAME)}у, чтобы он вас добавил.")
+        return
+    await m.answer(f"Здравствуйте, {h(u['name'])}! Роль: {ROLE_NAMES[u['role']]}.",
+                   reply_markup=menu_kb(u))
+
+
+@router.message(Command("id"))
+async def my_id(m: Message):
+    await m.answer(f"Ваш ID: <code>{m.from_user.id}</code>")
+
+
+@router.message(F.text == B_CANCEL)
+async def cancel_input(m: Message, state: FSMContext):
+    await state.clear()
+    u = me(m.from_user.id)
+    if u:
+        await m.answer("Отменено.", reply_markup=menu_kb(u))
+
+
+@router.message(F.text.in_(MENU_BUTTONS))
+async def menu_dispatch(m: Message, state: FSMContext):
+    """Кнопки меню работают всегда, даже посреди ввода — ввод при этом сбрасывается."""
+    await state.clear()
+    await MENU_FUNCS[m.text](m, state)
+
+
+# ======================= списки и карточки =======================
+async def show_list(target, u, kind, offset=0, edit=False):
+    if kind == "p":
+        creator = u["tg_id"] if u["role"] == ROLE_SENDER else None
+        rows = db.list_transfers(ST_PENDING, creator, PAGE, offset)
+        total = db.count_transfers(ST_PENDING, creator)
+        title = "⏳ Невыданные переводы" + (" (ваши)" if creator else "")
+    elif kind == "m":
+        rows = db.list_transfers(None, u["tg_id"], PAGE, offset)
+        total = db.count_transfers(None, u["tg_id"])
+        title = "📋 Мои переводы"
+    else:
+        if not is_admin(u):
+            return
+        rows = db.list_transfers(None, None, PAGE, offset)
+        total = db.count_transfers()
+        title = "📋 Все переводы"
+    if not total:
+        text = f"{title}: пусто."
+        kb = None
+    else:
+        text = f"{title}: {total} шт. Нажмите на перевод, чтобы открыть."
+        if kind == "p":
+            p = db.stats(creator_id=u["tg_id"] if u["role"] == ROLE_SENDER else None)["pending"]
+            text += f"\nОбщая сумма: <b>{money(p['usd'], p['uzs'])}</b>"
+        kb = list_kb(rows, kind, offset, total)
+    if edit:
+        try:
+            await target.edit_text(text, reply_markup=kb)
+        except Exception:
+            pass
+    else:
+        await target.answer(text, reply_markup=kb)
+
+
+async def m_pending(m: Message, state: FSMContext):
+    await state.clear()
+    u = me(m.from_user.id)
+    if u:
+        await show_list(m, u, "p")
+
+
+async def m_all(m: Message, state: FSMContext):
+    await state.clear()
+    u = me(m.from_user.id)
+    if is_admin(u):
+        await show_list(m, u, "a")
+
+
+async def m_mine(m: Message, state: FSMContext):
+    await state.clear()
+    u = me(m.from_user.id)
+    if u:
+        await show_list(m, u, "m")
+
+
+@router.callback_query(F.data.startswith("ls:"))
+async def cb_list(c: CallbackQuery):
+    u = me(c.from_user.id)
+    if not u:
+        return await c.answer()
+    _, kind, off = c.data.split(":")
+    await show_list(c.message, u, kind, int(off), edit=True)
+    await c.answer()
+
+
+async def open_card(c_or_m, tid, edit=False):
+    uid = c_or_m.from_user.id
+    u, t = me(uid), db.get_transfer(tid)
+    target = c_or_m.message if isinstance(c_or_m, CallbackQuery) else c_or_m
+    if not t:
+        await target.answer("Перевод не найден (возможно, удалён).")
+        return
+    if not can_view(u, t):
+        await target.answer("Нет доступа к этому переводу.")
+        return
+    if edit:
+        try:
+            await target.edit_text(card_text(t), reply_markup=card_kb(t, u))
+            return
+        except Exception:
+            pass
+    await target.answer(card_text(t), reply_markup=card_kb(t, u))
+
+
+@router.callback_query(F.data.startswith("t:"))
+async def cb_card(c: CallbackQuery):
+    """Открыть карточку новым сообщением (из списка или уведомления)."""
+    await open_card(c, int(c.data[2:]))
+    await c.answer()
+
+
+@router.callback_query(F.data.startswith("tb:"))
+async def cb_card_back(c: CallbackQuery):
+    """Вернуться к карточке / обновить её в том же сообщении."""
+    await open_card(c, int(c.data[3:]), edit=True)
+    await c.answer()
+
+
+@router.callback_query(F.data.startswith("chk:"))
+async def cb_check(c: CallbackQuery):
+    u, t = me(c.from_user.id), db.get_transfer(int(c.data[4:]))
+    if not can_view(u, t) or not t["check_file_id"]:
+        return await c.answer("Нет чека")
+    fid = t["check_file_id"]
+    cap = f"🧾 Чек перевода №{t['id']}"
+    if fid.startswith("local:"):
+        path = fid[6:]
+        if not os.path.exists(path):
+            return await c.answer("Файл чека не найден", show_alert=True)
+        if path.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+            await c.message.answer_photo(FSInputFile(path), caption=cap)
+        else:
+            await c.message.answer_document(FSInputFile(path), caption=cap)
+    elif fid.startswith("doc:"):
+        await c.message.answer_document(fid[4:], caption=cap)
+    else:
+        await c.message.answer_photo(fid, caption=cap)
+    await c.answer()
+
+
+# ======================= создание перевода =======================
+class Create(StatesGroup):
+    s_name = State()
+    s_phone = State()
+    check = State()
+    usd = State()
+    uzs = State()
+    r_name = State()
+    r_phone = State()
+    comment = State()
+    confirm = State()
+
+
+async def new_transfer(m: Message, state: FSMContext):
+    await state.clear()
+    u = me(m.from_user.id)
+    if not u or u["role"] not in (ROLE_ADMIN, ROLE_SENDER):
+        return
+    await state.set_state(Create.s_name)
+    await m.answer("1/8. Имя <b>отправителя</b>:", reply_markup=input_kb())
+
+
+@router.message(Create.s_name, F.text)
+async def c_s_name(m: Message, state: FSMContext):
+    await state.update_data(sender_name=m.text.strip())
+    await state.set_state(Create.s_phone)
+    await m.answer("2/8. Телефон отправителя:")
+
+
+@router.message(Create.s_phone, F.text)
+async def c_s_phone(m: Message, state: FSMContext):
+    await state.update_data(sender_phone=m.text.strip())
+    await state.set_state(Create.check)
+    await m.answer("3/8. Отправьте <b>фото чека</b> (или файл). Нет чека — нажмите «Пропустить».",
+                   reply_markup=input_kb(B_SKIP))
+
+
+def file_id_of(m: Message):
+    if m.photo:
+        return m.photo[-1].file_id
+    if m.document:
+        return "doc:" + m.document.file_id
+    return None
+
+
+@router.message(Create.check)
+async def c_check(m: Message, state: FSMContext):
+    fid = file_id_of(m)
+    if not fid and m.text != B_SKIP:
+        await m.answer("Отправьте фото/файл чека или нажмите «Пропустить».")
+        return
+    await state.update_data(check_file_id=fid)
+    await state.set_state(Create.usd)
+    await m.answer("4/8. Сумма выдачи в <b>USD</b> (если в долларах не выдаётся — 0):",
+                   reply_markup=input_kb("0"))
+
+
+@router.message(Create.usd, F.text)
+async def c_usd(m: Message, state: FSMContext):
+    v = parse_amount(m.text)
+    if v is None:
+        await m.answer("Введите число, например 500 или 0.")
+        return
+    await state.update_data(amount_usd=v)
+    await state.set_state(Create.uzs)
+    await m.answer("5/8. Сумма выдачи в <b>сумах</b> (если нет — 0):", reply_markup=input_kb("0"))
+
+
+@router.message(Create.uzs, F.text)
+async def c_uzs(m: Message, state: FSMContext):
+    v = parse_amount(m.text)
+    if v is None:
+        await m.answer("Введите число, например 1 200 000 или 0.")
+        return
+    d = await state.get_data()
+    if v == 0 and d["amount_usd"] == 0:
+        await m.answer("Обе суммы равны нулю. Введите сумму в сумах (или нажмите «Отмена» и начните заново).")
+        return
+    await state.update_data(amount_uzs=int(round(v)))
+    await state.set_state(Create.r_name)
+    await m.answer("6/8. Имя <b>получателя</b>:", reply_markup=input_kb())
+
+
+@router.message(Create.r_name, F.text)
+async def c_r_name(m: Message, state: FSMContext):
+    await state.update_data(recipient_name=m.text.strip())
+    await state.set_state(Create.r_phone)
+    await m.answer("7/8. Телефон получателя:")
+
+
+@router.message(Create.r_phone, F.text)
+async def c_r_phone(m: Message, state: FSMContext):
+    await state.update_data(recipient_phone=m.text.strip())
+    await state.set_state(Create.comment)
+    await m.answer("8/8. Комментарий к переводу (или «Пропустить»):", reply_markup=input_kb(B_SKIP))
+
+
+@router.message(Create.comment, F.text)
+async def c_comment(m: Message, state: FSMContext):
+    await state.update_data(comment="" if m.text == B_SKIP else m.text.strip())
+    d = await state.get_data()
+    await state.set_state(Create.confirm)
+    text = (
+        "Проверьте перевод:\n\n"
+        f"👤 Отправитель: {h(d['sender_name'])}, {h(d['sender_phone'])}\n"
+        f"🧾 Чек: {'есть' if d['check_file_id'] else 'нет'}\n"
+        f"💵 Сумма: <b>{money(d['amount_usd'], d['amount_uzs'])}</b>\n"
+        f"🎯 Получатель: {h(d['recipient_name'])}, {h(d['recipient_phone'])}\n"
+        + (f"💬 Комментарий: {h(d['comment'])}\n" if d["comment"] else "")
+    )
+    kb = InlineKeyboardMarkup(inline_keyboard=[[ib("✅ Создать", "cr:ok"), ib("🚫 Отмена", "cr:no")]])
+    await m.answer(text, reply_markup=kb)
+
+
+@router.callback_query(F.data.startswith("cr:"))
+async def c_confirm(c: CallbackQuery, state: FSMContext):
+    u = me(c.from_user.id)
+    if await state.get_state() != Create.confirm.state or not u:
+        return await c.answer("Устарело")
+    d = await state.get_data()
+    await state.clear()
+    if c.data == "cr:no":
+        await c.message.edit_text("Создание отменено.")
+        await c.message.answer("Меню:", reply_markup=menu_kb(u))
+        return await c.answer()
+    tid = db.create_transfer(u["tg_id"], d["sender_name"], d["sender_phone"], d["check_file_id"],
+                             d["amount_usd"], d["amount_uzs"], d["recipient_name"], d["recipient_phone"])
+    if d.get("comment"):
+        db.add_comment(tid, u["tg_id"], d["comment"])
+    t = db.get_transfer(tid)
+    await c.message.edit_text("✅ Перевод создан.")
+    await c.message.answer(card_text(t), reply_markup=card_kb(t, u))
+    await c.message.answer(
+        f"Секретный код для клиента: <b><code>{t['code']}</code></b>", reply_markup=menu_kb(u))
+    await notify([ADMIN_ID] + cashier_ids(),
+                 f"🆕 Новый перевод от {h(u['name'])}\n{short(t)}", tid, exclude=u["tg_id"])
+    await journal(f"🆕 Создан {short(t)} ({h(u['name'])})")
+    await c.answer()
+
+
+# ======================= выдача =======================
+@router.callback_query(F.data.startswith("iss:"))
+async def cb_issue(c: CallbackQuery):
+    u, t = me(c.from_user.id), db.get_transfer(int(c.data[4:]))
+    if not u or u["role"] not in (ROLE_ADMIN, ROLE_CASHIER) or not t:
+        return await c.answer("Нет доступа")
+    kb = InlineKeyboardMarkup(inline_keyboard=[[ib("✅ Да, выдано", f"issok:{t['id']}"),
+                                                ib("⬅️ Назад", f"tb:{t['id']}")]])
+    await c.message.edit_text(
+        f"Подтвердите выдачу:\n\n{short(t)}\nПолучатель: {h(t['recipient_name'])}, "
+        f"{h(t['recipient_phone'])}\nКод: <b>{t['code']}</b>", reply_markup=kb)
+    await c.answer()
+
+
+@router.callback_query(F.data.startswith("issok:"))
+async def cb_issue_ok(c: CallbackQuery):
+    u = me(c.from_user.id)
+    tid = int(c.data[6:])
+    if not u or u["role"] not in (ROLE_ADMIN, ROLE_CASHIER):
+        return await c.answer("Нет доступа")
+    ok, err = db.issue(tid, u["tg_id"])
+    t = db.get_transfer(tid)
+    if not ok:
+        await c.message.answer("⚠️ " + h(err))
+        if t and "не хватает" in err:
+            await notify([ADMIN_ID], f"⚠️ {h(u['name'])} не может выдать перевод — в кассе не хватает денег.\n"
+                                     f"{short(t)}\n{h(err)}", tid, exclude=u["tg_id"])
+        return await c.answer()
+    await c.message.edit_text(card_text(t), reply_markup=card_kb(t, u))
+    bal = db.balance()
+    msg = (f"✅ Выдан {short(t)}\nВыдал: {h(u['name'])}\n"
+           f"Остаток в кассе: <b>{money(bal['USD'], bal['UZS'])}</b>")
+    await notify([ADMIN_ID, t["creator_id"]], msg, tid, exclude=u["tg_id"])
+    await journal(msg)
+    await c.answer("Выдано ✅")
+
+
+# ======================= комментарии =======================
+class Comment(StatesGroup):
+    text = State()
+
+
+@router.callback_query(F.data.startswith("coms:"))
+async def cb_comments(c: CallbackQuery):
+    u, t = me(c.from_user.id), db.get_transfer(int(c.data[5:]))
+    if not can_view(u, t):
+        return await c.answer("Нет доступа")
+    cs = db.comments(t["id"])
+    if not cs:
+        return await c.answer("Комментариев пока нет", show_alert=True)
+    text = f"💬 Комментарии к переводу №{t['id']}:\n\n" + "\n\n".join(
+        f"<b>{h(db.user_name(x['author_id']))}</b> · {local(x['created_at'])}\n{h(x['text'])}" for x in cs)
+    await c.message.answer(text[:4000], reply_markup=InlineKeyboardMarkup(
+        inline_keyboard=[[ib("✍️ Написать", f"com:{t['id']}"), ib("📄 Перевод", f"t:{t['id']}")]]))
+    await c.answer()
+
+
+@router.callback_query(F.data.startswith("com:"))
+async def cb_comment(c: CallbackQuery, state: FSMContext):
+    u, t = me(c.from_user.id), db.get_transfer(int(c.data[4:]))
+    if not can_view(u, t):
+        return await c.answer("Нет доступа")
+    await state.set_state(Comment.text)
+    await state.update_data(tid=t["id"])
+    await c.message.answer(f"Напишите комментарий к переводу №{t['id']}:", reply_markup=input_kb())
+    await c.answer()
+
+
+@router.message(Comment.text, F.text)
+async def comment_text(m: Message, state: FSMContext):
+    u = me(m.from_user.id)
+    tid = (await state.get_data())["tid"]
+    await state.clear()
+    t = db.get_transfer(tid)
+    if not can_view(u, t):
+        return
+    db.add_comment(tid, u["tg_id"], m.text.strip())
+    await m.answer("💬 Комментарий сохранён.", reply_markup=menu_kb(u))
+    await notify([ADMIN_ID, t["creator_id"]] + cashier_ids(),
+                 f"💬 {h(u['name'])} → перевод №{tid}:\n{h(m.text.strip())}", tid, exclude=u["tg_id"])
+    await journal(f"💬 {h(u['name'])} → №{tid}: {h(m.text.strip()[:300])}")
+
+
+# ======================= напоминания =======================
+class Remind(StatesGroup):
+    when = State()
+    text = State()
+
+
+@router.callback_query(F.data.startswith("rem:"))
+async def cb_remind(c: CallbackQuery, state: FSMContext):
+    u, t = me(c.from_user.id), db.get_transfer(int(c.data[4:]))
+    if not can_view(u, t):
+        return await c.answer("Нет доступа")
+    await state.set_state(Remind.when)
+    await state.update_data(tid=t["id"])
+    await c.message.answer(
+        f"⏰ Когда напомнить о переводе №{t['id']}?\n"
+        "Примеры: <code>30м</code>, <code>2ч</code>, <code>1д</code>, <code>18:30</code>, "
+        "<code>05.12 10:00</code>", reply_markup=input_kb("1ч", "Завтра 10:00"))
+    await c.answer()
+
+
+@router.message(Remind.when, F.text)
+async def remind_when(m: Message, state: FSMContext):
+    txt = m.text.strip()
+    if txt.lower().startswith("завтра"):
+        tm = txt.split()[-1] if len(txt.split()) > 1 else "10:00"
+        tomorrow = datetime.now(TZ) + timedelta(days=1)
+        txt = f"{tomorrow:%d.%m.%Y} {tm}"
+    when = parse_when(txt)
+    if not when or when <= now_utc():
+        await m.answer("Не понял время. Примеры: 30м, 2ч, 1д, 18:30, 05.12 10:00")
+        return
+    await state.update_data(when=when.isoformat())
+    await state.set_state(Remind.text)
+    await m.answer(f"Напомню {when.astimezone(TZ):%d.%m.%Y %H:%M}. Текст напоминания:",
+                   reply_markup=input_kb(B_SKIP))
+
+
+@router.message(Remind.text, F.text)
+async def remind_text(m: Message, state: FSMContext):
+    u = me(m.from_user.id)
+    d = await state.get_data()
+    await state.clear()
+    text = "Проверить перевод" if m.text == B_SKIP else m.text.strip()
+    when = datetime.fromisoformat(d["when"])
+    db.add_reminder(d["tid"], u["tg_id"], when, text)
+    await m.answer(f"⏰ Напоминание сохранено на {when.astimezone(TZ):%d.%m.%Y %H:%M}.",
+                   reply_markup=menu_kb(u))
+
+
+async def reminder_loop():
+    while True:
+        try:
+            for r in db.due_reminders():
+                t = db.get_transfer(r["transfer_id"])
+                info = short(t) + f"\n{STATUS[t['status']]}" if t else f"№{r['transfer_id']} (удалён)"
+                await notify([r["user_id"]], f"⏰ <b>Напоминание</b>\n{h(r['text'])}\n\n{info}",
+                             r["transfer_id"] if t else None)
+                db.mark_reminder_sent(r["id"])
+        except Exception as e:
+            logging.exception("reminder loop: %s", e)
+        await asyncio.sleep(20)
+
+
+# ======================= операции админа над переводом =======================
+class Edit(StatesGroup):
+    value = State()
+
+
+@router.callback_query(F.data.startswith("edit:"))
+async def cb_edit(c: CallbackQuery):
+    u, t = me(c.from_user.id), db.get_transfer(int(c.data[5:]))
+    if not is_admin(u) or not t:
+        return await c.answer("Только для админа")
+    tid = t["id"]
+    rows = [[ib(label, f"ef:{tid}:{f}")] for f, label in EDITABLE_FIELDS.items()]
+    rows.append([ib("🧾 Заменить чек", f"ef:{tid}:check"), ib("🔐 Новый код", f"ef:{tid}:code")])
+    rows.append([ib("⬅️ Назад", f"tb:{tid}")])
+    await c.message.edit_text(f"Что изменить в переводе №{tid}?",
+                              reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await c.answer()
+
+
+@router.callback_query(F.data.startswith("ef:"))
+async def cb_edit_field(c: CallbackQuery, state: FSMContext):
+    u = me(c.from_user.id)
+    if not is_admin(u):
+        return await c.answer("Только для админа")
+    _, tid, field = c.data.split(":")
+    tid = int(tid)
+    if field == "code":
+        code = db.regenerate_code(tid, u["tg_id"])
+        await c.message.answer(f"🔐 Новый код для №{tid}: <b><code>{code}</code></b>")
+        await notify(cashier_ids() + [db.get_transfer(tid)["creator_id"]],
+                     f"🔐 У перевода №{tid} новый секретный код: <b>{code}</b>", tid, exclude=u["tg_id"])
+        await open_card(c, tid)
+        return await c.answer()
+    await state.set_state(Edit.value)
+    await state.update_data(tid=tid, field=field)
+    label = "фото/файл нового чека" if field == "check" else f"новое значение «{EDITABLE_FIELDS[field]}»"
+    await c.message.answer(f"Отправьте {label}:", reply_markup=input_kb())
+    await c.answer()
+
+
+@router.message(Edit.value)
+async def edit_value(m: Message, state: FSMContext):
+    u = me(m.from_user.id)
+    d = await state.get_data()
+    tid, field = d["tid"], d["field"]
+    if field == "check":
+        fid = file_id_of(m)
+        if not fid:
+            return await m.answer("Отправьте фото или файл.")
+        field, value = "check_file_id", fid
+    elif field in ("amount_usd", "amount_uzs"):
+        value = parse_amount(m.text or "")
+        if value is None:
+            return await m.answer("Введите число.")
+        if field == "amount_uzs":
+            value = int(round(value))
+    else:
+        if not m.text:
+            return await m.answer("Введите текст.")
+        value = m.text.strip()
+    await state.clear()
+    try:
+        db.update_field(tid, field, value, u["tg_id"])
+    except ValueError as e:
+        return await m.answer("⚠️ " + h(str(e)), reply_markup=menu_kb(u))
+    await m.answer("✏️ Изменено.", reply_markup=menu_kb(u))
+    t = db.get_transfer(tid)
+    await m.answer(card_text(t), reply_markup=card_kb(t, u))
+    await journal(f"✏️ {h(u['name'])} изменил перевод №{tid}")
+
+
+def confirm_kb(action, tid):
+    return InlineKeyboardMarkup(inline_keyboard=[[ib("Да", f"{action}ok:{tid}"), ib("Нет", f"tb:{tid}")]])
+
+
+CONFIRM_Q = {
+    "cnl": "Отменить перевод №{}? Он уйдёт из списка невыданных.",
+    "del": "Удалить перевод №{} навсегда? Это действие не отменить.",
+    "undo": "Отменить выдачу перевода №{}? Сумма вернётся в кассу, перевод снова станет «не выдан».",
+    "rst": "Восстановить перевод №{}?",
+}
+
+
+@router.callback_query(F.data.regexp(r"^(cnl|del|undo|rst):\d+$"))
+async def cb_ask(c: CallbackQuery):
+    u = me(c.from_user.id)
+    if not is_admin(u):
+        return await c.answer("Только для админа")
+    action, tid = c.data.split(":")
+    await c.message.edit_text(CONFIRM_Q[action].format(tid), reply_markup=confirm_kb(action, tid))
+    await c.answer()
+
+
+@router.callback_query(F.data.regexp(r"^(cnl|del|undo|rst)ok:\d+$"))
+async def cb_do(c: CallbackQuery):
+    u = me(c.from_user.id)
+    if not is_admin(u):
+        return await c.answer("Только для админа")
+    action, tid = c.data.split(":")
+    action, tid = action[:-2], int(tid)
+    t = db.get_transfer(tid)
+    fn = {"cnl": db.cancel, "del": db.delete, "undo": db.undo_issue, "rst": db.restore}[action]
+    if not t or not fn(tid, u["tg_id"]):
+        return await c.answer("Не получилось: статус перевода не подходит.", show_alert=True)
+    names = {"cnl": "❌ Отменён", "del": "🗑 Удалён", "undo": "↩️ Отменена выдача", "rst": "♻️ Восстановлен"}
+    msg = f"{names[action]} {short(t)}"
+    await journal(msg + f" ({h(u['name'])})")
+    await notify([t["creator_id"]] + (cashier_ids() if action != "del" else []), msg,
+                 tid if action != "del" else None, exclude=u["tg_id"])
+    if action == "del":
+        await c.message.edit_text(msg)
+    else:
+        await open_card(c, tid, edit=True)
+    await c.answer("Готово")
+
+
+@router.callback_query(F.data.startswith("hist:"))
+async def cb_hist(c: CallbackQuery):
+    u = me(c.from_user.id)
+    if not is_admin(u):
+        return await c.answer("Только для админа")
+    tid = int(c.data[5:])
+    rows = db.audit_for(tid)
+    acts = {"create": "создал", "issue": "выдал", "undo_issue": "отменил выдачу", "cancel": "отменил",
+            "restore": "восстановил", "edit": "изменил", "comment": "комментарий",
+            "reminder": "напоминание", "new_code": "новый код"}
+    text = f"📜 История перевода №{tid}:\n\n" + "\n".join(
+        f"{local(r['created_at'])} · <b>{h(db.user_name(r['user_id']))}</b> — "
+        f"{acts.get(r['action'], r['action'])}: {h(r['details'] or '')}" for r in rows)
+    await c.message.answer(text[:4000])
+    await c.answer()
+
+
+# ======================= поиск =======================
+class Search(StatesGroup):
+    q = State()
+
+
+async def m_search(m: Message, state: FSMContext):
+    await state.clear()
+    if not me(m.from_user.id):
+        return
+    await state.set_state(Search.q)
+    await m.answer("Введите номер перевода, код, телефон или имя:", reply_markup=input_kb())
+
+
+@router.message(Search.q, F.text)
+async def search_q(m: Message, state: FSMContext):
+    u = me(m.from_user.id)
+    await state.clear()
+    rows = db.search(m.text, creator_id=u["tg_id"] if u["role"] == ROLE_SENDER else None, limit=PAGE)
+    await m.answer(f"Найдено: {len(rows)}", reply_markup=menu_kb(u))
+    if rows:
+        await m.answer("Результаты:", reply_markup=list_kb(rows, "s", 0, len(rows)))
+
+
+# ======================= касса =======================
+class Cash(StatesGroup):
+    amount = State()
+    note = State()
+
+
+def cash_text():
+    bal = db.balance()
+    pend = db.stats()["pending"]
+    rest_usd = bal["USD"] - pend["usd"]
+    rest_uzs = bal["UZS"] - pend["uzs"]
+    warn = ""
+    if rest_usd < 0 or rest_uzs < 0:
+        warn = "\n⚠️ <b>Денег в кассе не хватит на все невыданные переводы!</b>"
+    return (f"💰 <b>Касса</b>\n\nОстаток: <b>${num(bal['USD'])}</b> | <b>{num(bal['UZS'])} сум</b>\n"
+            f"Не выдано: {pend['n']} шт · {money(pend['usd'], pend['uzs'])}\n"
+            f"Останется после выдачи всех: ${num(rest_usd)} | {num(rest_uzs)} сум{warn}")
+
+
+async def m_cash(m: Message, state: FSMContext):
+    await state.clear()
+    u = me(m.from_user.id)
+    if not u or u["role"] not in (ROLE_ADMIN, ROLE_CASHIER):
+        return
+    rows = []
+    if is_admin(u):
+        rows += [[ib("➕ Пополнить USD", "cash:dep:USD"), ib("➕ Пополнить сум", "cash:dep:UZS")],
+                 [ib("➖ Изъять USD", "cash:wd:USD"), ib("➖ Изъять сум", "cash:wd:UZS")]]
+    rows.append([ib("📜 История кассы", "cash:hist:-")])
+    await m.answer(cash_text(), reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+@router.callback_query(F.data.startswith("cash:"))
+async def cb_cash(c: CallbackQuery, state: FSMContext):
+    u = me(c.from_user.id)
+    if not u or u["role"] not in (ROLE_ADMIN, ROLE_CASHIER):
+        return await c.answer()
+    _, kind, cur = c.data.split(":")
+    if kind == "hist":
+        kinds = {"deposit": "➕ Пополнение", "withdraw": "➖ Изъятие", "issue": "✅ Выдача",
+                 "reversal": "↩️ Возврат"}
+        ops = db.cash_history(40)
+        text = "📜 <b>История кассы</b> (последние 40):\n\n" + ("\n".join(
+            f"{local(o['created_at'])} · {kinds.get(o['kind'], o['kind'])} "
+            f"{'+' if o['amount'] > 0 else ''}{num(o['amount'])} {'$' if o['currency'] == 'USD' else 'сум'}"
+            f"{' · №' + str(o['transfer_id']) if o['transfer_id'] else ''}"
+            f" · {h(db.user_name(o['user_id']))}{' · ' + h(o['note']) if o['note'] else ''}"
+            for o in ops) or "пусто")
+        await c.message.answer(text[:4000])
+        return await c.answer()
+    if not is_admin(u):
+        return await c.answer("Только для админа")
+    await state.set_state(Cash.amount)
+    await state.update_data(kind=kind, cur=cur)
+    what = "пополнения" if kind == "dep" else "изъятия"
+    await c.message.answer(f"Сумма {what} в {'USD' if cur == 'USD' else 'сумах'}:", reply_markup=input_kb())
+    await c.answer()
+
+
+@router.message(Cash.amount, F.text)
+async def cash_amount(m: Message, state: FSMContext):
+    v = parse_amount(m.text)
+    if not v:
+        return await m.answer("Введите число больше нуля.")
+    await state.update_data(amount=v)
+    await state.set_state(Cash.note)
+    await m.answer("Примечание (например «депозит от 03.12») или «Пропустить»:",
+                   reply_markup=input_kb(B_SKIP))
+
+
+@router.message(Cash.note, F.text)
+async def cash_note(m: Message, state: FSMContext):
+    u = me(m.from_user.id)
+    d = await state.get_data()
+    await state.clear()
+    note = "" if m.text == B_SKIP else m.text.strip()
+    if d["kind"] == "dep":
+        db.deposit(d["cur"], d["amount"], u["tg_id"], note)
+        sign = "➕ Касса пополнена"
+    else:
+        db.withdraw(d["cur"], d["amount"], u["tg_id"], note)
+        sign = "➖ Из кассы изъято"
+    amt = f"${num(d['amount'])}" if d["cur"] == "USD" else f"{num(d['amount'])} сум"
+    await m.answer(f"{sign}: {amt}\n\n" + cash_text(), reply_markup=menu_kb(u))
+    bal = db.balance()
+    msg = f"{sign}: {amt} {('· ' + h(note)) if note else ''}\nОстаток: {money(bal['USD'], bal['UZS'])}"
+    await notify(cashier_ids(), msg)
+    await journal(msg)
+
+
+# ======================= отчёты =======================
+PERIODS = {"today": "Сегодня", "7": "7 дней", "30": "30 дней", "all": "Всё время"}
+
+
+def period_start(p):
+    if p == "all":
+        return None
+    now = datetime.now(TZ)
+    if p == "today":
+        start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    else:
+        start = now - timedelta(days=int(p))
+    return start.astimezone(timezone.utc)
+
+
+def block(title, s):
+    return (f"<b>{title}</b>\n"
+            f"  Создано: {s['created']['n']} · {money(s['created']['usd'], s['created']['uzs'])}\n"
+            f"  Выдано: {s['issued']['n']} · {money(s['issued']['usd'], s['issued']['uzs'])}\n"
+            f"  Не выдано (сейчас): {s['pending']['n']} · {money(s['pending']['usd'], s['pending']['uzs'])}")
+
+
+def report_text(u, p):
+    since = period_start(p)
+    head = f"📊 <b>Отчёт: {PERIODS[p]}</b>\n\n"
+    if not is_admin(u):
+        return head + block(h(u["name"]), db.stats(since, u["tg_id"]))
+    parts = [head + cash_text(), "━━━ По создателям ━━━"]
+    for cr in db.creators():
+        s = db.stats(since, cr["tg_id"])
+        if cr["active"] or s["created"]["n"] or s["pending"]["n"]:
+            parts.append(block("👤 " + h(cr["name"]), s))
+    parts.append("━━━━━━━━━━━━")
+    parts.append(block("Σ Итого", db.stats(since)))
+    return "\n\n".join(parts)
+
+
+def report_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [ib(v, f"rep:{k}") for k, v in PERIODS.items()],
+        [ib("📥 Выгрузить в Excel (CSV)", "rep:csv")]])
+
+
+async def m_report(m: Message, state: FSMContext):
+    await state.clear()
+    u = me(m.from_user.id)
+    if not u or u["role"] not in (ROLE_ADMIN, ROLE_SENDER):
+        return
+    await m.answer(report_text(u, "today"), reply_markup=report_kb())
+
+
+@router.callback_query(F.data.startswith("rep:"))
+async def cb_report(c: CallbackQuery):
+    u = me(c.from_user.id)
+    if not u or u["role"] not in (ROLE_ADMIN, ROLE_SENDER):
+        return await c.answer()
+    p = c.data[4:]
+    if p == "csv":
+        cid = None if is_admin(u) else u["tg_id"]
+        data = export_csv(db, cid)
+        rows = db.all_transfers(cid)
+        fname = f"perevody_{datetime.now(TZ):%Y-%m-%d}.csv"
+        await c.message.answer_document(BufferedInputFile(data, filename=fname),
+                                        caption=f"Переводов: {len(rows)}")
+        return await c.answer()
+    try:
+        await c.message.edit_text(report_text(u, p), reply_markup=report_kb())
+    except Exception:
+        pass
+    await c.answer()
+
+
+# ======================= пользователи =======================
+USERS_HELP = (
+    "\n\n<b>Команды:</b>\n"
+    "<code>/add_sender ID Имя</code> — добавить отправителя\n"
+    "<code>/add_cashier ID Имя</code> — добавить раздатчика\n"
+    "<code>/rename ID Новое имя</code> — переименовать\n"
+    "<code>/remove ID</code> — отключить пользователя\n\n"
+    "ID человек узнаёт, написав боту /start или /id."
+)
+
+
+@router.message(Command("users"))
+async def m_users(m: Message, state: FSMContext):
+    await state.clear()
+    if not is_admin(me(m.from_user.id)):
+        return
+    lines = [f"{ROLE_NAMES[x['role']]}: <b>{h(x['name'])}</b> · <code>{x['tg_id']}</code>" for x in db.users()]
+    await m.answer("👥 <b>Пользователи</b>\n\n" + "\n".join(lines) + USERS_HELP)
+
+
+@router.message(Command("add_sender", "add_cashier", "rename"))
+async def cmd_add(m: Message):
+    if not is_admin(me(m.from_user.id)):
+        return
+    parts = (m.text or "").split(maxsplit=2)
+    if len(parts) < 3 or not parts[1].lstrip("-").isdigit():
+        return await m.answer("Формат: <code>/add_sender 123456789 Отправитель 1</code>")
+    cmd, uid, name = parts[0].lstrip("/").split("@")[0], int(parts[1]), parts[2].strip()
+    if uid == ADMIN_ID:
+        return await m.answer("Это ID админа.")
+    if cmd == "rename":
+        u = db.get_user(uid)
+        if not u:
+            return await m.answer("Пользователь не найден.")
+        role = u["role"]
+    else:
+        role = ROLE_SENDER if cmd == "add_sender" else ROLE_CASHIER
+    db.upsert_user(uid, name, role)
+    db.log(m.from_user.id, "user", None, f"{cmd} {uid} {name}")
+    await m.answer(f"Готово: {h(name)} — {ROLE_NAMES[role]}.")
+    if cmd != "rename":
+        await send(uid, f"Вас добавили в бот переводов как «{ROLE_NAMES[role]}». Нажмите /start")
+
+
+@router.message(Command("remove"))
+async def cmd_remove(m: Message):
+    if not is_admin(me(m.from_user.id)):
+        return
+    parts = (m.text or "").split()
+    if len(parts) < 2 or not parts[1].lstrip("-").isdigit():
+        return await m.answer("Формат: <code>/remove 123456789</code>")
+    ok = db.deactivate_user(int(parts[1]))
+    db.log(m.from_user.id, "user", None, f"remove {parts[1]}")
+    await m.answer("Пользователь отключён." if ok else "Не найден (или это админ).")
+
+
+MENU_FUNCS = {B_NEW: None}  # заполняется ниже
+
+
+@router.message()
+async def fallback(m: Message, state: FSMContext):
+    u = me(m.from_user.id)
+    if await state.get_state():
+        await m.answer("Ожидаю другой ввод. Нажмите «🚫 Отмена», чтобы выйти.")
+    elif u:
+        await m.answer("Выберите действие в меню.", reply_markup=menu_kb(u))
+    else:
+        await start(m, state)
+
+
+MENU_FUNCS.update({
+    B_NEW: new_transfer, B_PENDING: m_pending, B_ALL: m_all, B_MINE: m_mine,
+    B_SEARCH: m_search, B_CASH: m_cash, B_REPORT: m_report, B_USERS: m_users,
+})
+
+
+# ======================= запуск =======================
+async def main():
+    global bot
+    if not BOT_TOKEN or not ADMIN_ID:
+        raise SystemExit("Заполните BOT_TOKEN и ADMIN_ID в файле .env")
+    db.upsert_user(ADMIN_ID, ADMIN_NAME, ROLE_ADMIN)
+    bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    dp = Dispatcher(storage=MemoryStorage())
+    dp.include_router(router)
+    asyncio.create_task(reminder_loop())
+    if PANEL_PASSWORD:
+        import web  # веб-панель НОЗИМа (для APK)
+        await web.start(sys.modules[__name__])
+    else:
+        logging.info("PANEL_PASSWORD не задан — веб-панель выключена")
+    logging.info("Бот запущен")
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

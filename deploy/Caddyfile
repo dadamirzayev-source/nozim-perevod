@@ -1,0 +1,6 @@
+# Замените адрес на свой домен или поддомен.
+# Caddy сам получит HTTPS-сертификат (Let's Encrypt).
+nozim.example.com {
+    encode gzip
+    reverse_proxy 127.0.0.1:8080
+}

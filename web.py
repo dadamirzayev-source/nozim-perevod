@@ -1,0 +1,288 @@
+"""Веб-панель НОЗИМа (из неё же собирается APK). Работает в том же процессе, что и бот.
+
+aiohttp устанавливается вместе с aiogram, отдельно ставить не нужно.
+"""
+import hmac
+import io
+import json
+import logging
+import os
+import time
+import uuid
+
+from aiohttp import web
+
+from common import ADMIN_ID, PANEL_HOST, PANEL_PASSWORD, PANEL_PORT, UPLOAD_DIR
+from panel_api import ApiError, PanelAPI
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+STATIC = os.path.join(HERE, "static")
+COOKIE = "nz_sess"
+ALLOWED_EXT = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".pdf"}
+_fails: dict[str, list[float]] = {}
+
+
+def _ip(req):
+    fwd = req.headers.get("X-Forwarded-For", "")
+    return fwd.split(",")[0].strip() if fwd else (req.remote or "?")
+
+
+def _json(data, status=200):
+    return web.json_response(data, status=status, dumps=lambda o: json.dumps(o, ensure_ascii=False))
+
+
+def _sniff(data: bytes) -> str:
+    if data[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data[:4] == b"%PDF":
+        return "application/pdf"
+    return "application/octet-stream"
+
+
+class Panel:
+    def __init__(self, ctx):
+        self.ctx = ctx              # модуль бота: db, bot, notify, journal
+        self.api = PanelAPI(ctx.db)
+
+    # ---------- уведомления в Telegram ----------
+    async def dispatch(self, events):
+        for e in events:
+            try:
+                if "journal" in e:
+                    await self.ctx.journal(e["journal"])
+                else:
+                    await self.ctx.notify(e["to"], e["text"], e.get("tid"), exclude=ADMIN_ID)
+            except Exception as ex:
+                logging.warning("panel event failed: %s", ex)
+
+    async def run(self, fn, *a):
+        try:
+            res, ev = fn(*a)
+        except ApiError as e:
+            return _json({"error": str(e)}, 400)
+        await self.dispatch(ev)
+        return _json(res)
+
+    # ---------- вход ----------
+    @web.middleware
+    async def auth_mw(self, req, handler):
+        if req.path.startswith("/api/") and req.path != "/api/login":
+            if not self.ctx.db.check_session(req.cookies.get(COOKIE)):
+                return _json({"error": "auth"}, 401)
+        resp = await handler(req)
+        resp.headers["X-Frame-Options"] = "DENY"
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        resp.headers["Referrer-Policy"] = "no-referrer"
+        if req.path.startswith("/api/"):
+            resp.headers["Cache-Control"] = "no-store"
+        return resp
+
+    async def login(self, req):
+        ip = _ip(req)
+        now = time.time()
+        recent = [t for t in _fails.get(ip, []) if now - t < 900]
+        _fails[ip] = recent
+        if len(recent) >= 5:
+            return _json({"error": "Слишком много попыток. Подождите 15 минут."}, 429)
+        try:
+            data = await req.json()
+        except Exception:
+            data = {}
+        if not hmac.compare_digest(str(data.get("password", "")).encode(), PANEL_PASSWORD.encode()):
+            recent.append(now)
+            logging.warning("Неверный пароль панели с %s", ip)
+            return _json({"error": "Неверный пароль"}, 403)
+        token = self.ctx.db.new_session()
+        resp = _json({"ok": True})
+        secure = req.secure or req.headers.get("X-Forwarded-Proto") == "https"
+        resp.set_cookie(COOKIE, token, max_age=30 * 86400, httponly=True, secure=secure,
+                        samesite="Strict", path="/")
+        await self.ctx.journal(f"🔑 Вход в панель НОЗИМа (IP {ip})")
+        return resp
+
+    async def logout(self, req):
+        self.ctx.db.drop_session(req.cookies.get(COOKIE))
+        resp = _json({"ok": True})
+        resp.del_cookie(COOKIE, path="/")
+        return resp
+
+    # ---------- файлы чеков ----------
+    async def _save_upload(self, field) -> str:
+        ext = os.path.splitext(field.filename or "")[1].lower() or ".jpg"
+        if ext not in ALLOWED_EXT:
+            raise ApiError("Чек: допустимы фото (jpg, png, webp, heic) или pdf")
+        os.makedirs(UPLOAD_DIR, exist_ok=True)
+        path = os.path.join(UPLOAD_DIR, f"{uuid.uuid4().hex}{ext}")
+        size = 0
+        with open(path, "wb") as f:
+            while chunk := await field.read_chunk():
+                size += len(chunk)
+                if size > 10 * 1024 * 1024:
+                    f.close()
+                    os.remove(path)
+                    raise ApiError("Файл больше 10 МБ")
+                f.write(chunk)
+        return "local:" + path
+
+    async def _read_multipart(self, req):
+        data, file_id = {}, None
+        reader = await req.multipart()
+        while (part := await reader.next()) is not None:
+            if part.name == "check" and part.filename:
+                file_id = await self._save_upload(part)
+            elif part.name:
+                data[part.name] = await part.text()
+        return data, file_id
+
+    async def get_check(self, req):
+        t = self.ctx.db.get_transfer(int(req.match_info["id"]))
+        if not t or not t["check_file_id"]:
+            raise web.HTTPNotFound()
+        fid = t["check_file_id"]
+        if fid.startswith("local:"):
+            path = fid[6:]
+            if not os.path.exists(path):
+                raise web.HTTPNotFound()
+            with open(path, "rb") as f:
+                body = f.read()
+        else:
+            buf = await self.ctx.bot.download(fid[4:] if fid.startswith("doc:") else fid, destination=io.BytesIO())
+            body = buf.getvalue()
+        return web.Response(body=body, content_type=_sniff(body),
+                            headers={"Cache-Control": "private, max-age=86400"})
+
+    # ---------- API ----------
+    async def meta(self, req):
+        return _json(self.api.meta())
+
+    async def transfers(self, req):
+        q = req.query
+        return _json(self.api.list_transfers(q.get("status", "pending"), q.get("q", ""), q.get("creator"),
+                                             int(q.get("offset", 0) or 0)))
+
+    async def transfer(self, req):
+        try:
+            return _json(self.api.detail(req.match_info["id"]))
+        except ApiError as e:
+            return _json({"error": str(e)}, 404)
+
+    async def create(self, req):
+        try:
+            data, fid = await self._read_multipart(req)
+        except ApiError as e:
+            return _json({"error": str(e)}, 400)
+        return await self.run(self.api.create, data, fid)
+
+    async def upload_check(self, req):
+        try:
+            _, fid = await self._read_multipart(req)
+            if not fid:
+                raise ApiError("Файл не получен")
+        except ApiError as e:
+            return _json({"error": str(e)}, 400)
+        return await self.run(self.api.set_check, req.match_info["id"], fid)
+
+    async def action(self, req):
+        tid, act = req.match_info["id"], req.match_info["action"]
+        try:
+            body = await req.json() if req.can_read_body else {}
+        except Exception:
+            body = {}
+        simple = {"issue": self.api.issue, "cancel": self.api.cancel, "restore": self.api.restore,
+                  "undo": self.api.undo, "delete": self.api.delete, "newcode": self.api.new_code}
+        if act in simple:
+            return await self.run(simple[act], tid)
+        if act == "edit":
+            return await self.run(self.api.edit, tid, body.get("field"), body.get("value"))
+        if act == "comment":
+            return await self.run(self.api.comment, tid, body.get("text"))
+        if act == "reminder":
+            return await self.run(self.api.reminder, tid, body.get("when"), body.get("text"))
+        raise web.HTTPNotFound()
+
+    async def cash(self, req):
+        return _json(self.api.cash())
+
+    async def cash_op(self, req):
+        b = await req.json()
+        return await self.run(self.api.cash_op, b.get("kind"), b.get("currency"), b.get("amount"), b.get("note"))
+
+    async def report(self, req):
+        return _json(self.api.report(req.query.get("period", "today")))
+
+    async def users(self, req):
+        return _json(self.api.users())
+
+    async def user_save(self, req):
+        b = await req.json()
+        return await self.run(self.api.user_save, b.get("id"), b.get("name"), b.get("role"))
+
+    async def user_remove(self, req):
+        return await self.run(self.api.user_remove, req.match_info["id"])
+
+    async def export(self, req):
+        from common import export_csv
+        from datetime import datetime
+        from common import TZ
+        data = export_csv(self.ctx.db)
+        name = f"perevody_{datetime.now(TZ):%Y-%m-%d}.csv"
+        return web.Response(body=data, content_type="text/csv", charset="utf-8",
+                            headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+    # ---------- статика ----------
+    async def index(self, req):
+        return web.FileResponse(os.path.join(STATIC, "index.html"), headers={"Cache-Control": "no-cache"})
+
+    async def sw(self, req):
+        return web.FileResponse(os.path.join(STATIC, "sw.js"),
+                                headers={"Cache-Control": "no-cache", "Service-Worker-Allowed": "/"})
+
+    async def manifest(self, req):
+        return web.FileResponse(os.path.join(STATIC, "manifest.webmanifest"),
+                                headers={"Content-Type": "application/manifest+json"})
+
+    async def assetlinks(self, req):
+        path = os.path.join(HERE, "assetlinks.json")
+        if not os.path.exists(path):
+            raise web.HTTPNotFound()
+        return web.FileResponse(path, headers={"Content-Type": "application/json"})
+
+    def app(self):
+        app = web.Application(middlewares=[self.auth_mw], client_max_size=12 * 1024 * 1024)
+        r = app.router
+        r.add_get("/", self.index)
+        r.add_get("/sw.js", self.sw)
+        r.add_get("/manifest.webmanifest", self.manifest)
+        r.add_get("/.well-known/assetlinks.json", self.assetlinks)
+        r.add_static("/static/", STATIC)
+        r.add_post("/api/login", self.login)
+        r.add_post("/api/logout", self.logout)
+        r.add_get("/api/meta", self.meta)
+        r.add_get("/api/transfers", self.transfers)
+        r.add_post("/api/transfers", self.create)
+        r.add_get("/api/transfers/{id:\\d+}", self.transfer)
+        r.add_get("/api/transfers/{id:\\d+}/check", self.get_check)
+        r.add_post("/api/transfers/{id:\\d+}/check", self.upload_check)
+        r.add_post("/api/transfers/{id:\\d+}/{action}", self.action)
+        r.add_get("/api/cash", self.cash)
+        r.add_post("/api/cash", self.cash_op)
+        r.add_get("/api/report", self.report)
+        r.add_get("/api/users", self.users)
+        r.add_post("/api/users", self.user_save)
+        r.add_delete("/api/users/{id:-?\\d+}", self.user_remove)
+        r.add_get("/api/export.csv", self.export)
+        return app
+
+
+async def start(ctx):
+    if len(PANEL_PASSWORD) < 8:
+        logging.error("PANEL_PASSWORD слишком короткий (нужно минимум 8 символов) — панель не запущена")
+        return
+    runner = web.AppRunner(Panel(ctx).app())
+    await runner.setup()
+    await web.TCPSite(runner, PANEL_HOST, PANEL_PORT).start()
+    logging.info("Веб-панель: http://%s:%s", PANEL_HOST, PANEL_PORT)

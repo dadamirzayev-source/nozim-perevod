@@ -1,0 +1,288 @@
+"""Логика веб-панели НОЗИМа. Без веб-фреймворка, чтобы её легко было проверять.
+
+Каждая операция возвращает (результат, события). События — уведомления в Telegram,
+которые web.py отправляет через бота: {"to": [id...], "text": "...", "tid": 12} или
+{"journal": "..."}.
+"""
+import html
+from datetime import datetime, timedelta, timezone
+
+from common import (ADMIN_ID, PAGE, ROLE_NAMES, STATUS, TZ, money, num, parse_amount,
+                    parse_when)
+from db import (EDITABLE_FIELDS, ROLE_ADMIN, ROLE_CASHIER, ROLE_SENDER, ST_CANCELLED,
+                ST_ISSUED, ST_PENDING, now_utc, parse_iso)
+
+h = html.escape
+
+
+class ApiError(Exception):
+    pass
+
+
+def _ts(s):
+    """Время для панели: ISO с часовым поясом Ташкента."""
+    return parse_iso(s).astimezone(TZ).isoformat() if s else None
+
+
+def _short(t):
+    return (f"№{t['id']}: {h(t['sender_name'])} → <b>{h(t['recipient_name'])}</b>, "
+            f"{money(t['amount_usd'], t['amount_uzs'])}")
+
+
+class PanelAPI:
+    def __init__(self, db):
+        self.db = db
+        self.actor = ADMIN_ID
+
+    # ---------- помощники ----------
+    def _cashiers(self):
+        return [u["tg_id"] for u in self.db.users(ROLE_CASHIER)]
+
+    def _t(self, tid):
+        t = self.db.get_transfer(int(tid))
+        if not t:
+            raise ApiError("Перевод не найден")
+        return t
+
+    def _row(self, t):
+        return {
+            "id": t["id"], "status": t["status"], "status_text": STATUS[t["status"]],
+            "code": t["code"], "amount_usd": t["amount_usd"], "amount_uzs": t["amount_uzs"],
+            "amount_text": money(t["amount_usd"], t["amount_uzs"]),
+            "sender_name": t["sender_name"], "sender_phone": t["sender_phone"],
+            "recipient_name": t["recipient_name"], "recipient_phone": t["recipient_phone"],
+            "creator_id": t["creator_id"], "creator": self.db.user_name(t["creator_id"]),
+            "created_at": _ts(t["created_at"]), "issued_at": _ts(t["issued_at"]),
+            "issued_by": self.db.user_name(t["issued_by"]) if t["issued_by"] else None,
+            "has_check": bool(t["check_file_id"]), "comments": self.db.comment_count(t["id"]),
+        }
+
+    # ---------- переводы ----------
+    def list_transfers(self, status="pending", q="", creator=None, offset=0, limit=50):
+        creator = int(creator) if creator else None
+        if q:
+            rows = self.db.search(q, creator_id=creator, limit=limit)
+            if status and status != "all":
+                rows = [r for r in rows if r["status"] == status]
+            total = len(rows)
+        else:
+            st = None if status in (None, "", "all") else status
+            rows = self.db.list_transfers(st, creator, limit, int(offset))
+            total = self.db.count_transfers(st, creator)
+        return {"items": [self._row(r) for r in rows], "total": total}
+
+    def detail(self, tid):
+        t = self._t(tid)
+        d = self._row(t)
+        d["comments_list"] = [{"author": self.db.user_name(c["author_id"]), "text": c["text"],
+                               "at": _ts(c["created_at"])} for c in self.db.comments(t["id"])]
+        d["reminders"] = [{"at": _ts(r["remind_at"]), "text": r["text"],
+                           "who": self.db.user_name(r["user_id"])} for r in self.db.reminders_for(t["id"])]
+        d["history"] = [{"at": _ts(a["created_at"]), "who": self.db.user_name(a["user_id"]),
+                         "action": a["action"], "details": a["details"]} for a in self.db.audit_for(t["id"])]
+        return d
+
+    def create(self, data, check_file_id=None):
+        req = ["sender_name", "sender_phone", "recipient_name", "recipient_phone"]
+        for k in req:
+            if not str(data.get(k, "")).strip():
+                raise ApiError("Заполните все поля отправителя и получателя")
+        usd = parse_amount(str(data.get("amount_usd") or "0"))
+        uzs = parse_amount(str(data.get("amount_uzs") or "0"))
+        if usd is None or uzs is None:
+            raise ApiError("Неверная сумма")
+        if usd == 0 and uzs == 0:
+            raise ApiError("Укажите сумму в USD или в сумах")
+        tid = self.db.create_transfer(self.actor, data["sender_name"].strip(), data["sender_phone"].strip(),
+                                      check_file_id, usd, int(round(uzs)),
+                                      data["recipient_name"].strip(), data["recipient_phone"].strip())
+        if str(data.get("comment", "")).strip():
+            self.db.add_comment(tid, self.actor, data["comment"].strip())
+        t = self._t(tid)
+        ev = [{"to": self._cashiers(), "text": f"🆕 Новый перевод от {h(self.db.user_name(self.actor))}\n{_short(t)}",
+               "tid": tid},
+              {"journal": f"🆕 Создан {_short(t)} ({h(self.db.user_name(self.actor))}, панель)"}]
+        return self.detail(tid), ev
+
+    def issue(self, tid):
+        ok, err = self.db.issue(int(tid), self.actor)
+        if not ok:
+            raise ApiError(err)
+        t = self._t(tid)
+        bal = self.db.balance()
+        msg = (f"✅ Выдан {_short(t)}\nВыдал: {h(self.db.user_name(self.actor))}\n"
+               f"Остаток в кассе: <b>{money(bal['USD'], bal['UZS'])}</b>")
+        return self.detail(tid), [{"to": [t["creator_id"]], "text": msg, "tid": t["id"]}, {"journal": msg}]
+
+    def _simple(self, tid, fn, label, notify_cashiers=True):
+        t = self._t(tid)
+        if not fn(int(tid), self.actor):
+            raise ApiError("Это действие не подходит для текущего статуса перевода")
+        msg = f"{label} {_short(t)}"
+        to = [t["creator_id"]] + (self._cashiers() if notify_cashiers else [])
+        ev = [{"to": to, "text": msg, "tid": None if label.startswith("🗑") else t["id"]},
+              {"journal": msg + " (панель)"}]
+        return ev
+
+    def cancel(self, tid):
+        ev = self._simple(tid, self.db.cancel, "❌ Отменён")
+        return self.detail(tid), ev
+
+    def restore(self, tid):
+        ev = self._simple(tid, self.db.restore, "♻️ Восстановлен")
+        return self.detail(tid), ev
+
+    def undo(self, tid):
+        ev = self._simple(tid, self.db.undo_issue, "↩️ Отменена выдача")
+        return self.detail(tid), ev
+
+    def delete(self, tid):
+        ev = self._simple(tid, self.db.delete, "🗑 Удалён", notify_cashiers=False)
+        return {"deleted": int(tid)}, ev
+
+    def new_code(self, tid):
+        t = self._t(tid)
+        code = self.db.regenerate_code(t["id"], self.actor)
+        return self.detail(tid), [{"to": self._cashiers() + [t["creator_id"]],
+                                   "text": f"🔐 У перевода №{t['id']} новый секретный код: <b>{code}</b>",
+                                   "tid": t["id"]}]
+
+    def edit(self, tid, field, value):
+        t = self._t(tid)
+        if field not in EDITABLE_FIELDS:
+            raise ApiError("Это поле нельзя изменить")
+        if field in ("amount_usd", "amount_uzs"):
+            v = parse_amount(str(value))
+            if v is None:
+                raise ApiError("Неверная сумма")
+            value = int(round(v)) if field == "amount_uzs" else v
+            other = t["amount_uzs"] if field == "amount_usd" else t["amount_usd"]
+            if value == 0 and not other:
+                raise ApiError("Обе суммы не могут быть нулевыми")
+        else:
+            value = str(value).strip()
+            if not value:
+                raise ApiError("Пустое значение")
+        try:
+            self.db.update_field(t["id"], field, value, self.actor)
+        except ValueError as e:
+            raise ApiError(str(e))
+        return self.detail(tid), [{"journal": f"✏️ {h(self.db.user_name(self.actor))} изменил перевод "
+                                              f"№{t['id']}: {EDITABLE_FIELDS[field]} (панель)"}]
+
+    def set_check(self, tid, file_id):
+        t = self._t(tid)
+        self.db.update_field(t["id"], "check_file_id", file_id, self.actor)
+        return self.detail(tid), []
+
+    def comment(self, tid, text):
+        t = self._t(tid)
+        text = str(text or "").strip()
+        if not text:
+            raise ApiError("Пустой комментарий")
+        self.db.add_comment(t["id"], self.actor, text)
+        name = h(self.db.user_name(self.actor))
+        return self.detail(tid), [
+            {"to": [t["creator_id"]] + self._cashiers(), "text": f"💬 {name} → перевод №{t['id']}:\n{h(text)}",
+             "tid": t["id"]},
+            {"journal": f"💬 {name} → №{t['id']}: {h(text[:300])}"}]
+
+    def reminder(self, tid, when, text):
+        t = self._t(tid)
+        dt = None
+        when = str(when or "").strip()
+        if "T" in when:  # из поля datetime-local браузера: 2026-12-05T10:00
+            try:
+                dt = datetime.fromisoformat(when).replace(tzinfo=TZ).astimezone(timezone.utc)
+            except ValueError:
+                dt = None
+        else:
+            dt = parse_when(when)
+        if not dt or dt <= now_utc():
+            raise ApiError("Неверное время напоминания (оно должно быть в будущем)")
+        self.db.add_reminder(t["id"], self.actor, dt, str(text or "").strip() or "Проверить перевод")
+        return self.detail(tid), []
+
+    # ---------- касса ----------
+    def cash(self):
+        bal = self.db.balance()
+        pend = self.db.stats()["pending"]
+        kinds = {"deposit": "Пополнение", "withdraw": "Изъятие", "issue": "Выдача", "reversal": "Возврат"}
+        return {
+            "usd": bal["USD"], "uzs": bal["UZS"],
+            "pending": pend, "rest_usd": bal["USD"] - pend["usd"], "rest_uzs": bal["UZS"] - pend["uzs"],
+            "history": [{"at": _ts(o["created_at"]), "kind": kinds.get(o["kind"], o["kind"]),
+                         "currency": o["currency"], "amount": o["amount"], "transfer_id": o["transfer_id"],
+                         "who": self.db.user_name(o["user_id"]), "note": o["note"] or ""}
+                        for o in self.db.cash_history(100)],
+        }
+
+    def cash_op(self, kind, currency, amount, note=""):
+        if currency not in ("USD", "UZS") or kind not in ("deposit", "withdraw"):
+            raise ApiError("Неверная операция")
+        v = parse_amount(str(amount))
+        if not v:
+            raise ApiError("Введите сумму больше нуля")
+        note = str(note or "").strip()
+        (self.db.deposit if kind == "deposit" else self.db.withdraw)(currency, v, self.actor, note)
+        bal = self.db.balance()
+        amt = f"${num(v)}" if currency == "USD" else f"{num(v)} сум"
+        sign = "➕ Касса пополнена" if kind == "deposit" else "➖ Из кассы изъято"
+        msg = f"{sign}: {amt} {('· ' + h(note)) if note else ''}\nОстаток: {money(bal['USD'], bal['UZS'])}"
+        return self.cash(), [{"to": self._cashiers(), "text": msg, "tid": None}, {"journal": msg}]
+
+    # ---------- отчёт ----------
+    def report(self, period="today"):
+        now = datetime.now(TZ)
+        since = None
+        if period == "today":
+            since = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        elif period in ("7", "30"):
+            since = now - timedelta(days=int(period))
+        since = since.astimezone(timezone.utc) if since else None
+        creators = []
+        for cr in self.db.creators():
+            s = self.db.stats(since, cr["tg_id"])
+            if cr["active"] or s["created"]["n"] or s["pending"]["n"]:
+                creators.append({"id": cr["tg_id"], "name": cr["name"], "role": ROLE_NAMES[cr["role"]], **s})
+        return {"period": period, "cash": {k: v for k, v in self.cash().items() if k != "history"},
+                "creators": creators, "total": self.db.stats(since)}
+
+    # ---------- пользователи ----------
+    def users(self):
+        return [{"id": u["tg_id"], "name": u["name"], "role": u["role"], "role_text": ROLE_NAMES[u["role"]]}
+                for u in self.db.users()]
+
+    def user_save(self, uid, name, role):
+        try:
+            uid = int(uid)
+        except (TypeError, ValueError):
+            raise ApiError("ID должен быть числом")
+        name = str(name or "").strip()
+        if not name:
+            raise ApiError("Введите имя")
+        if uid == ADMIN_ID:
+            role = ROLE_ADMIN
+        elif role not in (ROLE_SENDER, ROLE_CASHIER):
+            raise ApiError("Неверная роль")
+        is_new = self.db.get_user(uid) is None
+        self.db.upsert_user(uid, name, role)
+        self.db.log(self.actor, "user", None, f"panel save {uid} {name} {role}")
+        ev = []
+        if is_new:
+            ev.append({"to": [uid], "text": f"Вас добавили в бот переводов как «{ROLE_NAMES[role]}». "
+                                            f"Нажмите /start", "tid": None})
+        return self.users(), ev
+
+    def user_remove(self, uid):
+        if not self.db.deactivate_user(int(uid)):
+            raise ApiError("Пользователь не найден (админа отключить нельзя)")
+        self.db.log(self.actor, "user", None, f"panel remove {uid}")
+        return self.users(), []
+
+    def meta(self):
+        return {"admin_name": self.db.user_name(ADMIN_ID), "page": PAGE,
+                "creators": [{"id": c["tg_id"], "name": c["name"]} for c in self.db.creators()],
+                "fields": EDITABLE_FIELDS,
+                "statuses": {ST_PENDING: STATUS[ST_PENDING], ST_ISSUED: STATUS[ST_ISSUED],
+                             ST_CANCELLED: STATUS[ST_CANCELLED]}}

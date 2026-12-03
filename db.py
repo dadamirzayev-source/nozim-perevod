@@ -305,8 +305,8 @@ class DB:
             "SELECT * FROM cash_ops ORDER BY id DESC LIMIT ?", (limit,)
         ).fetchall()
 
-    def issue(self, tid: int, user_id: int):
-        """Выдать перевод. Возвращает (ok, сообщение об ошибке)."""
+    def issue(self, tid: int, user_id: int, force: bool = False):
+        """Выдать перевод. force=True — выдать, даже если касса уйдёт в минус (только админ)."""
         t = self.get_transfer(tid)
         if not t:
             return False, "Перевод не найден."
@@ -318,7 +318,7 @@ class DB:
             short.append(f"USD: нужно {t['amount_usd']}, в кассе {bal['USD']}")
         if t["amount_uzs"] > bal["UZS"] + 1e-9:
             short.append(f"сум: нужно {t['amount_uzs']}, в кассе {bal['UZS']}")
-        if short:
+        if short and not force:
             return False, "В кассе не хватает денег.\n" + "\n".join(short)
         if t["amount_usd"]:
             self.cash_op("issue", "USD", -t["amount_usd"], user_id, "", tid, commit=False)
@@ -329,7 +329,7 @@ class DB:
             (ST_ISSUED, iso(now_utc()), user_id, tid),
         )
         self.conn.commit()
-        self.log(user_id, "issue", tid, "Выдан")
+        self.log(user_id, "issue", tid, "Выдан" + (" (касса ушла в минус)" if short else ""))
         return True, ""
 
     def undo_issue(self, tid: int, user_id: int):

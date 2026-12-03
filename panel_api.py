@@ -104,8 +104,8 @@ class PanelAPI:
               {"journal": f"🆕 Создан {_short(t)} ({h(self.db.user_name(self.actor))}, панель)"}]
         return self.detail(tid), ev
 
-    def issue(self, tid):
-        ok, err = self.db.issue(int(tid), self.actor)
+    def issue(self, tid, force=False):
+        ok, err = self.db.issue(int(tid), self.actor, force=bool(force))
         if not ok:
             raise ApiError(err)
         t = self._t(tid)

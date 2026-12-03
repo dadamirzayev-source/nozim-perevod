@@ -14,12 +14,13 @@ echo "=== Установка библиотек ==="
 venv/bin/pip install -q --upgrade pip
 venv/bin/pip install -q -r requirements.txt
 
-if [ ! -f .env ]; then
+if grep -q 'ваш-токен' .env 2>/dev/null || ! grep -qE '^BOT_TOKEN=[0-9]+:' .env 2>/dev/null || ! grep -qE '^ADMIN_ID=[0-9]{5,}' .env; then
   echo
   echo "=== Первая настройка ==="
-  read -rp "Токен бота от @BotFather: " TOKEN
-  read -rp "Ваш Telegram ID (от @userinfobot): " AID
-  read -rp "Пароль для приложения НОЗИМа (мин. 12 символов, Enter = без приложения): " PW
+  read -rp "1) TOKEN бота (от @BotFather, вставить правой кнопкой мыши): " TOKEN </dev/tty
+  read -rp "2) Telegram ID НОЗИМа (от @userinfobot): " AID </dev/tty
+  PW=""
+  TOKEN=$(echo "$TOKEN" | tr -d '[:space:]'); AID=$(echo "$AID" | tr -d '[:space:]')
   cp .env.example .env
   sed -i "s|^BOT_TOKEN=.*|BOT_TOKEN=$TOKEN|" .env
   sed -i "s|^ADMIN_ID=.*|ADMIN_ID=$AID|" .env

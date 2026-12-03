@@ -20,7 +20,14 @@
 
 ---
 
-## Установка на сервер (Ubuntu / Debian)
+## Установка одной строкой (самый простой способ)
+На компьютере с Windows откройте **cmd** и вставьте (IP замените на свой):
+```
+chcp 65001 & ssh -t root@188.227.106.113 "curl -fsSL https://raw.githubusercontent.com/dadamirzayev-source/nozim-perevod/main/get.sh -o /tmp/nz.sh && bash /tmp/nz.sh"
+```
+Спросит пароль сервера, токен бота и Telegram ID НОЗИМа. Эта же строка **обновляет** бота до последней версии (настройки и база сохраняются).
+
+## Установка на сервер вручную (Ubuntu / Debian)
 
 ### 1. Подготовка в Telegram
 - **@BotFather** → `/newbot` → получите **токен**.

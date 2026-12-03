@@ -20,6 +20,9 @@ STATIC = os.path.join(HERE, "static")
 COOKIE = "nz_sess"
 ALLOWED_EXT = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".pdf"}
 _fails: dict[str, list[float]] = {}
+LOCK_MIN = 5            # через сколько минут бездействия приложение снова просит PIN
+MAX_PIN_FAILS = 5       # после стольких неверных PIN устройство отключается
+PIN_FREE = {"/api/session", "/api/pin/set", "/api/unlock", "/api/lock", "/api/logout"}
 
 
 def _ip(req):
@@ -70,16 +73,60 @@ class Panel:
     # ---------- вход ----------
     @web.middleware
     async def auth_mw(self, req, handler):
-        if req.path.startswith("/api/") and req.path != "/api/login":
-            if not self.ctx.db.check_session(req.cookies.get(COOKIE)):
+        p = req.path
+        if p.startswith("/api/") and p != "/api/login":
+            token = req.cookies.get(COOKIE)
+            sess = self.ctx.db.session(token)
+            if not sess:
                 return _json({"error": "auth"}, 401)
+            if p not in PIN_FREE:
+                if not sess["pin_hash"]:
+                    return _json({"error": "pin_setup"}, 428)
+                if not self.ctx.db.is_unlocked(sess):
+                    return _json({"error": "locked"}, 423)
+                self.ctx.db.touch(token, LOCK_MIN)
         resp = await handler(req)
         resp.headers["X-Frame-Options"] = "DENY"
         resp.headers["X-Content-Type-Options"] = "nosniff"
         resp.headers["Referrer-Policy"] = "no-referrer"
-        if req.path.startswith("/api/"):
+        if p.startswith("/api/"):
             resp.headers["Cache-Control"] = "no-store"
         return resp
+
+    # ---------- PIN ----------
+    async def session_info(self, req):
+        s = self.ctx.db.session(req.cookies.get(COOKIE))
+        return _json({"pin_set": bool(s["pin_hash"]), "unlocked": self.ctx.db.is_unlocked(s)})
+
+    async def pin_set(self, req):
+        token = req.cookies.get(COOKIE)
+        s = self.ctx.db.session(token)
+        if s["pin_hash"] and not self.ctx.db.is_unlocked(s):
+            return _json({"error": "Сначала введите текущий PIN"}, 423)
+        pin = str((await req.json()).get("pin", ""))
+        if not (pin.isdigit() and 4 <= len(pin) <= 6):
+            return _json({"error": "PIN — от 4 до 6 цифр"}, 400)
+        self.ctx.db.set_pin(token, pin, LOCK_MIN)
+        return _json({"ok": True})
+
+    async def unlock(self, req):
+        token = req.cookies.get(COOKIE)
+        pin = str((await req.json()).get("pin", ""))
+        res, left = self.ctx.db.check_pin(token, pin, LOCK_MIN, MAX_PIN_FAILS)
+        if res == "ok":
+            return _json({"ok": True})
+        if res == "bad":
+            return _json({"error": f"Неверный PIN. Осталось попыток: {left}", "left": left}, 403)
+        msg = f"⚠️ В приложении {MAX_PIN_FAILS} раз ввели неверный PIN. Это устройство отключено (IP {_ip(req)})."
+        await self.ctx.notify([ADMIN_ID], msg)
+        await self.ctx.journal(msg)
+        resp = _json({"error": "Слишком много неверных PIN. Войдите заново по паролю."}, 401)
+        resp.del_cookie(COOKIE, path="/")
+        return resp
+
+    async def lock(self, req):
+        self.ctx.db.lock(req.cookies.get(COOKIE))
+        return _json({"ok": True})
 
     async def login(self, req):
         ip = _ip(req)
@@ -96,12 +143,14 @@ class Panel:
             recent.append(now)
             logging.warning("Неверный пароль панели с %s", ip)
             return _json({"error": "Неверный пароль"}, 403)
-        token = self.ctx.db.new_session()
+        token = self.ctx.db.new_session(device=req.headers.get("User-Agent", ""))
         resp = _json({"ok": True})
         secure = req.secure or req.headers.get("X-Forwarded-Proto") == "https"
         resp.set_cookie(COOKIE, token, max_age=30 * 86400, httponly=True, secure=secure,
                         samesite="Strict", path="/")
-        await self.ctx.journal(f"🔑 Вход в панель НОЗИМа (IP {ip})")
+        msg = f"🔑 Новый вход в приложение НОЗИМа по паролю (IP {ip}). Если это не вы — смените PANEL_PASSWORD."
+        await self.ctx.notify([ADMIN_ID], msg)
+        await self.ctx.journal(msg)
         return resp
 
     async def logout(self, req):
@@ -261,6 +310,10 @@ class Panel:
         r.add_static("/static/", STATIC)
         r.add_post("/api/login", self.login)
         r.add_post("/api/logout", self.logout)
+        r.add_get("/api/session", self.session_info)
+        r.add_post("/api/pin/set", self.pin_set)
+        r.add_post("/api/unlock", self.unlock)
+        r.add_post("/api/lock", self.lock)
         r.add_get("/api/meta", self.meta)
         r.add_get("/api/transfers", self.transfers)
         r.add_post("/api/transfers", self.create)

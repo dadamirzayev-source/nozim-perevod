@@ -104,6 +104,12 @@ class DB:
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.conn.executescript(SCHEMA)
+        for col in ("pin_hash TEXT", "unlocked_until TEXT", "pin_fails INTEGER NOT NULL DEFAULT 0",
+                    "device TEXT"):
+            try:
+                self.conn.execute(f"ALTER TABLE sessions ADD COLUMN {col}")
+            except sqlite3.OperationalError:
+                pass  # колонка уже есть
         self.conn.commit()
 
     # ---------- пользователи ----------
@@ -413,23 +419,74 @@ class DB:
             "SELECT * FROM reminders WHERE transfer_id=? AND sent=0 ORDER BY remind_at", (tid,)
         ).fetchall()
 
-    # ---------- сессии веб-панели ----------
-    def new_session(self, days=30) -> str:
+    # ---------- сессии веб-панели (вход по паролю + PIN) ----------
+    def new_session(self, days=30, device="") -> str:
         import secrets
         token = secrets.token_urlsafe(32)
-        self.conn.execute("INSERT INTO sessions(token,created_at,expires_at) VALUES(?,?,?)",
-                          (token, iso(now_utc()), iso(now_utc() + timedelta(days=days))))
+        self.conn.execute(
+            "INSERT INTO sessions(token,created_at,expires_at,device) VALUES(?,?,?,?)",
+            (token, iso(now_utc()), iso(now_utc() + timedelta(days=days)), device[:200]))
         self.conn.commit()
         return token
 
-    def check_session(self, token) -> bool:
+    def session(self, token):
+        """Действующая сессия или None."""
         if not token:
-            return False
-        r = self.conn.execute("SELECT expires_at FROM sessions WHERE token=?", (token,)).fetchone()
-        return bool(r) and parse_iso(r["expires_at"]) > now_utc()
+            return None
+        r = self.conn.execute("SELECT * FROM sessions WHERE token=?", (token,)).fetchone()
+        if not r or parse_iso(r["expires_at"]) <= now_utc():
+            return None
+        return r
+
+    def check_session(self, token) -> bool:
+        return self.session(token) is not None
 
     def drop_session(self, token):
         self.conn.execute("DELETE FROM sessions WHERE token=?", (token,))
+        self.conn.commit()
+
+    @staticmethod
+    def _pin_hash(pin: str, salt: bytes) -> str:
+        import hashlib
+        return salt.hex() + "$" + hashlib.pbkdf2_hmac("sha256", pin.encode(), salt, 200_000).hex()
+
+    def set_pin(self, token, pin: str, unlock_minutes=5):
+        import os as _os
+        self.conn.execute(
+            "UPDATE sessions SET pin_hash=?, pin_fails=0, unlocked_until=? WHERE token=?",
+            (self._pin_hash(pin, _os.urandom(16)), iso(now_utc() + timedelta(minutes=unlock_minutes)), token))
+        self.conn.commit()
+
+    def check_pin(self, token, pin: str, unlock_minutes=5, max_fails=5):
+        """Возвращает ('ok'|'bad'|'blocked', осталось_попыток)."""
+        import hmac
+        r = self.session(token)
+        if not r or not r["pin_hash"]:
+            return "blocked", 0
+        salt_hex, _ = r["pin_hash"].split("$", 1)
+        if hmac.compare_digest(self._pin_hash(pin, bytes.fromhex(salt_hex)), r["pin_hash"]):
+            self.conn.execute("UPDATE sessions SET pin_fails=0, unlocked_until=? WHERE token=?",
+                              (iso(now_utc() + timedelta(minutes=unlock_minutes)), token))
+            self.conn.commit()
+            return "ok", max_fails
+        fails = r["pin_fails"] + 1
+        if fails >= max_fails:
+            self.drop_session(token)
+            return "blocked", 0
+        self.conn.execute("UPDATE sessions SET pin_fails=? WHERE token=?", (fails, token))
+        self.conn.commit()
+        return "bad", max_fails - fails
+
+    def is_unlocked(self, r) -> bool:
+        return bool(r and r["unlocked_until"] and parse_iso(r["unlocked_until"]) > now_utc())
+
+    def touch(self, token, unlock_minutes=5):
+        self.conn.execute("UPDATE sessions SET unlocked_until=? WHERE token=?",
+                          (iso(now_utc() + timedelta(minutes=unlock_minutes)), token))
+        self.conn.commit()
+
+    def lock(self, token):
+        self.conn.execute("UPDATE sessions SET unlocked_until=NULL WHERE token=?", (token,))
         self.conn.commit()
 
     # ---------- отчёты ----------

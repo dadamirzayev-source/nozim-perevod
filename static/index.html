@@ -76,6 +76,18 @@ td.r,th.r{text-align:right}
 .login{min-height:100vh;display:grid;place-items:center;padding:20px;background:var(--brand)}
 .login .card{width:100%;max-width:360px;padding:24px}
 .login h2{margin:0 0 4px;color:var(--brand)}
+.pin{min-height:100vh;background:var(--brand);color:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px;gap:14px}
+.pin img{width:76px;height:76px;border-radius:18px}
+.pin h2{margin:0;font-size:20px}
+.pin .msg{min-height:20px;font-size:14px;color:#ffd7d2;text-align:center}
+.pin .dots{display:flex;gap:14px;margin:6px 0 10px}
+.pin .dots i{width:14px;height:14px;border-radius:50%;border:2px solid rgba(255,255,255,.7)}
+.pin .dots i.f{background:var(--gold);border-color:var(--gold)}
+.pad{display:grid;grid-template-columns:repeat(3,74px);gap:14px}
+.pad button{height:74px;border-radius:50%;border:0;background:rgba(255,255,255,.12);color:#fff;font-size:26px;font-weight:500}
+.pad button:active{background:rgba(255,255,255,.3)}
+.pad button.t{background:none;font-size:15px}
+.pin .link{background:none;border:0;color:rgba(255,255,255,.7);font-size:13px;margin-top:10px;text-decoration:underline}
 .empty{text-align:center;color:var(--muted);padding:30px 0}
 .pos{color:var(--ok)} .neg{color:var(--bad)}
 </style>
@@ -107,6 +119,8 @@ async function api(path, opt = {}) {
   if (o.json) { o.method = o.method || "POST"; o.headers = {"Content-Type": "application/json"}; o.body = JSON.stringify(o.json); delete o.json; }
   const r = await fetch(path, o);
   if (r.status === 401) { showLogin(); throw new Error("auth"); }
+  if (r.status === 423) { showPin("unlock"); throw new Error("auth"); }
+  if (r.status === 428) { showPin("setup"); throw new Error("auth"); }
   const d = await r.json().catch(() => ({}));
   if (!r.ok) { toast(d.error || "Ошибка " + r.status, true); throw new Error(d.error); }
   return d;
@@ -140,8 +154,63 @@ async function render() {
   try { await ({home, list, new: newForm, cash, more})[TAB](v); } catch (e) { if (e.message !== "auth") console.error(e); }
 }
 async function boot() {
+  let st;
+  try { st = await api("/api/session"); } catch (_) { return; }
+  if (!st.pin_set) return showPin("setup");
+  if (!st.unlocked) return showPin("unlock");
   try { META = await api("/api/meta"); } catch (_) { return; }
   shell(); render();
+}
+
+/* ---------- PIN ---------- */
+let pinBusy = false;
+function showPin(mode) {
+  closeSheet();
+  let v = "", first = "";
+  const titles = {setup: "Придумайте PIN-код (4–6 цифр)", confirm: "Повторите PIN-код", unlock: "Введите PIN-код"};
+  $("#app").innerHTML = `<div class="pin"><img src="/static/icons/icon-192.png" alt="">
+    <h2 id="pt"></h2><div class="dots" id="pd"></div><div class="msg" id="pm"></div>
+    <div class="pad">${[1,2,3,4,5,6,7,8,9].map(d => `<button data-d="${d}">${d}</button>`).join("")}
+      <button class="t" data-x="del">⌫</button><button data-d="0">0</button><button class="t" data-x="ok">OK</button></div>
+    <button class="link" id="pout">Выйти и войти по паролю</button></div>`;
+  const draw = () => { $("#pt").textContent = titles[mode]; $("#pd").innerHTML = Array.from({length: Math.max(4, v.length)}, (_, i) => `<i class="${i < v.length ? "f" : ""}"></i>`).join(""); };
+  const msg = t => { $("#pm").textContent = t || ""; };
+  const submit = async () => {
+    if (pinBusy || v.length < 4) return msg(v.length ? "Минимум 4 цифры" : "");
+    if (mode === "setup") { first = v; v = ""; mode = "confirm"; msg(""); return draw(); }
+    pinBusy = true;
+    try {
+      if (mode === "confirm") {
+        if (v !== first) { v = ""; first = ""; mode = "setup"; draw(); return msg("PIN не совпал, попробуйте ещё раз"); }
+        await api("/api/pin/set", {json: {pin: v}}); toast("PIN-код сохранён");
+      } else {
+        const r = await fetch("/api/unlock", {method: "POST", credentials: "same-origin", headers: {"Content-Type": "application/json"}, body: JSON.stringify({pin: v})});
+        const d = await r.json().catch(() => ({}));
+        if (r.status === 401) { toast(d.error || "Войдите заново", true); return showLogin(); }
+        if (!r.ok) { v = ""; draw(); if (navigator.vibrate) navigator.vibrate(200); return msg(d.error || "Неверный PIN"); }
+      }
+      boot();
+    } catch (_) {} finally { pinBusy = false; }
+  };
+  $("#app").querySelectorAll("[data-d]").forEach(b => b.onclick = () => { if (v.length < 6) { v += b.dataset.d; msg(""); draw(); if (mode === "unlock" && v.length === 6) submit(); } });
+  $("#app").querySelector('[data-x="del"]').onclick = () => { v = v.slice(0, -1); draw(); };
+  $("#app").querySelector('[data-x="ok"]').onclick = submit;
+  $("#pout").onclick = async () => { try { await api("/api/logout", {json: {}}); } catch (_) {} showLogin(); };
+  draw();
+}
+
+// Блокировка: при каждом запуске и после 30 секунд в фоне — снова PIN.
+let hiddenAt = 0;
+document.addEventListener("visibilitychange", async () => {
+  if (document.hidden) { hiddenAt = Date.now(); return; }
+  if (hiddenAt && Date.now() - hiddenAt > 30000 && $("nav")) {
+    try { await fetch("/api/lock", {method: "POST", credentials: "same-origin"}); } catch (_) {}
+    showPin("unlock");
+  }
+});
+async function start() {
+  try { await fetch("/api/lock", {method: "POST", credentials: "same-origin"}); } catch (_) {}
+  boot();
 }
 
 /* ---------- главная ---------- */
@@ -327,15 +396,16 @@ async function more(v) {
       <label>Имя</label><input id="uname" placeholder="Отправитель 1">
       <label>Роль</label><select id="urole"><option value="sender">Отправитель</option><option value="cashier">Раздатчик</option></select>
       <button class="btn" id="usave" style="width:100%;margin-top:12px">Сохранить</button></div>
-    <div class="btns"><a class="btn sec" style="text-align:center;text-decoration:none" href="/api/export.csv">📥 Excel (CSV)</a><button class="btn sec" id="out">🚪 Выйти</button></div>`;
+    <div class="btns"><a class="btn sec" style="text-align:center;text-decoration:none" href="/api/export.csv">📥 Excel (CSV)</a><button class="btn sec" id="cpin">🔐 Сменить PIN</button><button class="btn sec" id="out">🚪 Выйти</button></div>`;
   v.querySelectorAll("[data-ed]").forEach(b => b.onclick = () => { const u = us.find(x => String(x.id) === b.dataset.ed); $("#uid").value = u.id; $("#uname").value = u.name; $("#urole").value = u.role; $("#uname").focus(); });
   v.querySelectorAll("[data-rm]").forEach(b => b.onclick = async () => { if (!confirm("Отключить пользователя?")) return; await api("/api/users/" + b.dataset.rm, {method: "DELETE"}); toast("Отключён"); render(); });
   $("#usave").onclick = async () => { await api("/api/users", {json: {id: $("#uid").value, name: $("#uname").value, role: $("#urole").value}}); toast("Сохранено"); META = await api("/api/meta"); render(); };
+  $("#cpin").onclick = () => showPin("setup");
   $("#out").onclick = async () => { await api("/api/logout", {json: {}}); showLogin(); };
 }
 
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
-boot();
+start();
 </script>
 </body>
 </html>

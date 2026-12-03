@@ -257,8 +257,8 @@ class DB:
         if field not in EDITABLE_FIELDS and field not in ("check_file_id",):
             raise ValueError("Недопустимое поле")
         t = self.get_transfer(tid)
-        if field in ("amount_usd", "amount_uzs") and t["status"] == ST_ISSUED:
-            raise ValueError("Нельзя менять сумму выданного перевода. Сначала отмените выдачу.")
+        if t["status"] == ST_ISSUED:
+            raise ValueError("Перевод уже выдан — изменять его нельзя.")
         old = t[field]
         self.conn.execute(f"UPDATE transfers SET {field}=? WHERE id=?", (value, tid))
         self.conn.commit()
@@ -267,6 +267,9 @@ class DB:
         self.log(user_id, "edit", tid, f"{EDITABLE_FIELDS.get(field, 'Чек')}: {shown_old} → {shown_new}")
 
     def regenerate_code(self, tid: int, user_id: int) -> str:
+        t = self.get_transfer(tid)
+        if not t or t["status"] != ST_PENDING:
+            raise ValueError("Код можно менять только у невыданного перевода.")
         code = self._new_code()
         self.conn.execute("UPDATE transfers SET code=? WHERE id=?", (code, tid))
         self.conn.commit()
@@ -341,22 +344,8 @@ class DB:
         return r["c"] > 0
 
     def undo_issue(self, tid: int, user_id: int):
-        t = self.get_transfer(tid)
-        if not t or t["status"] != ST_ISSUED:
-            return False
-        # возвращаем в кассу ровно то, что из неё было списано по этому переводу
-        for r in self.conn.execute(
-                "SELECT currency, COALESCE(SUM(amount),0) s FROM cash_ops WHERE transfer_id=? "
-                "AND kind IN ('issue','reversal') GROUP BY currency", (tid,)).fetchall():
-            if r["s"] < -1e-9:
-                self.cash_op("reversal", r["currency"], -r["s"], user_id, "Отмена выдачи", tid, commit=False)
-        self.conn.execute(
-            "UPDATE transfers SET status=?, issued_at=NULL, issued_by=NULL WHERE id=?",
-            (ST_PENDING, tid),
-        )
-        self.conn.commit()
-        self.log(user_id, "undo_issue", tid, "Выдача отменена")
-        return True
+        """Отмена выдачи запрещена: выданный перевод окончательный."""
+        return False
 
     def cancel(self, tid: int, user_id: int):
         t = self.get_transfer(tid)

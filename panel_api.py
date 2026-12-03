@@ -144,7 +144,10 @@ class PanelAPI:
 
     def new_code(self, tid):
         t = self._t(tid)
-        code = self.db.regenerate_code(t["id"], self.actor)
+        try:
+            code = self.db.regenerate_code(t["id"], self.actor)
+        except ValueError as e:
+            raise ApiError(str(e))
         return self.detail(tid), [{"to": self._cashiers() + [t["creator_id"]],
                                    "text": f"🔐 У перевода №{t['id']} новый секретный код: <b>{code}</b>",
                                    "tid": t["id"]}]
@@ -174,7 +177,10 @@ class PanelAPI:
 
     def set_check(self, tid, file_id):
         t = self._t(tid)
-        self.db.update_field(t["id"], "check_file_id", file_id, self.actor)
+        try:
+            self.db.update_field(t["id"], "check_file_id", file_id, self.actor)
+        except ValueError as e:
+            raise ApiError(str(e))
         return self.detail(tid), []
 
     def comment(self, tid, text):

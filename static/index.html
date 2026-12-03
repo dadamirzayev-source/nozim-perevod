@@ -295,13 +295,12 @@ async function openT(id) {
     <div class="btns" style="margin-bottom:12px">
       ${t.status==="pending"?`<button class="btn ok" data-a="issue">✅ Выдано</button>`:""}
       ${t.status==="pending"?`<button class="btn sec" data-a="cancel">❌ Отменить</button>`:""}
-      ${t.status==="issued"?`<button class="btn sec" data-a="undo">↩️ Отменить выдачу</button>`:""}
       ${t.status==="cancelled"?`<button class="btn sec" data-a="restore">♻️ Восстановить</button>`:""}
-      <button class="btn sec" id="edit">✏️ Изменить</button>
-      <button class="btn sec" data-a="newcode">🔐 Новый код</button>
-      ${t.status!=="issued"?`<button class="btn bad" data-a="delete">🗑 Удалить</button>`:""}
+      ${t.status!=="issued"?`<button class="btn sec" id="edit">✏️ Изменить</button>`:""}
+      ${t.status==="pending"?`<button class="btn sec" data-a="newcode">🔐 Новый код</button>`:""}
+      ${t.status!=="issued"?`<button class="btn bad" data-a="delete">🗑 Удалить</button>`:`<div class="muted small" style="flex-basis:100%">🔒 Перевод выдан — изменить, отменить или удалить его нельзя.</div>`}
     </div>
-    <div class="card"><div class="row"><b>🧾 Чек</b><span class="sp"></span><label class="btn ghost" style="margin:0">${t.has_check?"Заменить":"Загрузить"}<input type="file" id="chk" accept="image/*,application/pdf" hidden></label></div>
+    <div class="card"><div class="row"><b>🧾 Чек</b><span class="sp"></span>${t.status!=="issued"?`<label class="btn ghost" style="margin:0">${t.has_check?"Заменить":"Загрузить"}<input type="file" id="chk" accept="image/*,application/pdf" hidden></label>`:""}</div>
       ${t.has_check?`<a href="/api/transfers/${t.id}/check" target="_blank"><img class="check" src="/api/transfers/${t.id}/check" alt="Чек" onerror="this.replaceWith(Object.assign(document.createElement('span'),{textContent:'Открыть файл чека',className:'muted'}))"></a>`:`<div class="muted small">Чека нет</div>`}</div>
     <div class="card"><b>💬 Комментарии</b>
       ${t.comments_list.map(c => `<div class="cm"><div class="small muted">${esc(c.author)} · ${dt(c.at)}</div>${esc(c.text)}</div>`).join("") || `<div class="muted small">Пока нет</div>`}
@@ -323,8 +322,8 @@ async function openT(id) {
   });
   $("#csend").onclick = async () => { const x = $("#ctext").value.trim(); if (!x) return; await api(`/api/transfers/${t.id}/comment`, {json: {text: x}}); toast("Комментарий добавлен"); openT(t.id); };
   $("#rsend").onclick = async () => { const w = $("#rwhen").value; if (!w) return toast("Укажите дату и время", true); await api(`/api/transfers/${t.id}/reminder`, {json: {when: w, text: $("#rtext").value}}); toast("Напоминание придёт в Telegram"); openT(t.id); };
-  $("#chk").onchange = async e => { const f = e.target.files[0]; if (!f) return; const fd = new FormData(); fd.append("check", f); await api(`/api/transfers/${t.id}/check`, {method: "POST", body: fd}); toast("Чек загружен"); openT(t.id); };
-  $("#edit").onclick = () => editT(t);
+  if ($("#chk")) $("#chk").onchange = async e => { const f = e.target.files[0]; if (!f) return; const fd = new FormData(); fd.append("check", f); await api(`/api/transfers/${t.id}/check`, {method: "POST", body: fd}); toast("Чек загружен"); openT(t.id); };
+  if ($("#edit")) $("#edit").onclick = () => editT(t);
 }
 
 function editT(t) {

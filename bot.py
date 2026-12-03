@@ -107,6 +107,7 @@ def card_text(t) -> str:
     if t["status"] == ST_ISSUED:
         src = "из кассы" if db.issued_from_cash(t["id"]) else "лично, не из кассы"
         lines.append(f"✅ Выдал: {h(db.user_name(t['issued_by']))} ({src}), {local(t['issued_at'])}")
+        lines.append("🔒 Перевод выдан — изменить, отменить или удалить его нельзя.")
     lines.append(f"🧾 Чек: {'есть' if t['check_file_id'] else 'нет'}")
     cc = db.comment_count(t["id"])
     if cc:
@@ -131,12 +132,13 @@ def card_kb(t, u):
         second.append(ib("🧾 Чек", f"chk:{tid}"))
     rows.append(second)
     if is_admin(u):
-        rows.append([ib("✏️ Изменить", f"edit:{tid}"), ib("📜 История", f"hist:{tid}")])
+        if st == ST_ISSUED:
+            rows.append([ib("📜 История", f"hist:{tid}")])
+        else:
+            rows.append([ib("✏️ Изменить", f"edit:{tid}"), ib("📜 История", f"hist:{tid}")])
         if st == ST_PENDING:
             rows.append([ib("❌ Отменить перевод", f"cnl:{tid}"), ib("🗑 Удалить", f"del:{tid}")])
-        elif st == ST_ISSUED:
-            rows.append([ib("↩️ Отменить выдачу", f"undo:{tid}")])
-        else:
+        elif st == ST_CANCELLED:
             rows.append([ib("♻️ Восстановить", f"rst:{tid}"), ib("🗑 Удалить", f"del:{tid}")])
     rows.append([ib("🔄 Обновить", f"tb:{tid}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -643,6 +645,8 @@ async def cb_edit(c: CallbackQuery):
     u, t = me(c.from_user.id), db.get_transfer(int(c.data[5:]))
     if not is_admin(u) or not t:
         return await c.answer("Только для админа")
+    if t["status"] == ST_ISSUED:
+        return await c.answer("🔒 Перевод выдан — изменять нельзя", show_alert=True)
     tid = t["id"]
     rows = [[ib(label, f"ef:{tid}:{f}")] for f, label in EDITABLE_FIELDS.items()]
     rows.append([ib("🧾 Заменить чек", f"ef:{tid}:check"), ib("🔐 Новый код", f"ef:{tid}:code")])
@@ -659,6 +663,8 @@ async def cb_edit_field(c: CallbackQuery, state: FSMContext):
         return await c.answer("Только для админа")
     _, tid, field = c.data.split(":")
     tid = int(tid)
+    if db.get_transfer(tid)["status"] == ST_ISSUED:
+        return await c.answer("🔒 Перевод выдан — изменять нельзя", show_alert=True)
     if field == "code":
         code = db.regenerate_code(tid, u["tg_id"])
         await c.message.answer(f"🔐 Новый код для №{tid}: <b><code>{code}</code></b>")
@@ -678,6 +684,9 @@ async def edit_value(m: Message, state: FSMContext):
     u = me(m.from_user.id)
     d = await state.get_data()
     tid, field = d["tid"], d["field"]
+    if db.get_transfer(tid)["status"] == ST_ISSUED:
+        await state.clear()
+        return await m.answer("🔒 Перевод выдан — изменять нельзя.", reply_markup=menu_kb(u))
     if field == "check":
         fid = file_id_of(m)
         if not fid:

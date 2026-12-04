@@ -64,7 +64,10 @@ input,select,textarea{width:100%;border:1px solid var(--line);background:#fff;bo
 textarea{min-height:70px;resize:vertical}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 .sheet{position:fixed;inset:0;z-index:20;background:rgba(10,20,20,.45);display:flex;align-items:flex-end;justify-content:center}
-.sheet .in{background:var(--bg);width:100%;max-width:860px;max-height:94vh;overflow:auto;border-radius:18px 18px 0 0;padding:16px 14px calc(20px + env(safe-area-inset-bottom))}
+.sheet .in{background:var(--bg);width:100%;max-width:860px;max-height:calc(100vh - env(safe-area-inset-top) - 10px);overflow:auto;-webkit-overflow-scrolling:touch;border-radius:18px 18px 0 0;padding:0 14px calc(20px + env(safe-area-inset-bottom))}
+.sheet .bar{position:sticky;top:0;z-index:2;background:var(--bg);margin:0 -14px 8px;padding:10px 14px;border-bottom:1px solid var(--line);display:flex;gap:8px}
+.sheet .bar .btn{padding:10px 14px}
+.sheet .back-bottom{margin-top:14px;width:100%}
 .code{font-size:34px;font-weight:800;letter-spacing:8px;color:var(--brand);font-variant-numeric:tabular-nums}
 .kv{display:grid;grid-template-columns:auto 1fr;gap:6px 14px;font-size:14.5px}
 .kv div:nth-child(odd){color:var(--muted)}
@@ -357,14 +360,24 @@ function trRow(t) {
 
 /* ---------- карточка перевода ---------- */
 function sheet(html) {
-  closeSheet();
+  closeSheet(true);
   const s = document.createElement("div"); s.className = "sheet"; s.id = "sheet";
-  s.innerHTML = `<div class="in">${html}</div>`;
+  s.innerHTML = `<div class="in"><div class="bar"><button class="btn sec" data-back>⬅️ Назад</button>
+      <span class="sp"></span><button class="btn sec" data-home>🏠 Главная</button></div>${html}
+    <button class="btn sec back-bottom" data-back>⬅️ Назад</button></div>`;
   s.onclick = e => { if (e.target === s) closeSheet(); };
+  s.querySelectorAll("[data-back]").forEach(b => b.onclick = () => closeSheet());
+  s.querySelector("[data-home]").onclick = () => { closeSheet(); go("home"); };
   document.body.appendChild(s); document.body.style.overflow = "hidden";
+  // кнопка «назад» телефона (Android) и жест закрывают окно, а не приложение
+  if (!history.state || !history.state.sheet) history.pushState({sheet: 1}, "");
   return s;
 }
-function closeSheet() { const s = $("#sheet"); if (s) s.remove(); document.body.style.overflow = ""; }
+function closeSheet(keepHistory) {
+  const s = $("#sheet"); if (s) s.remove(); document.body.style.overflow = "";
+  if (!keepHistory && history.state && history.state.sheet) history.replaceState(null, "");
+}
+window.addEventListener("popstate", () => { const s = $("#sheet"); if (s) { s.remove(); document.body.style.overflow = ""; } });
 
 async function openT(id) {
   const t = await api("/api/transfers/" + id);

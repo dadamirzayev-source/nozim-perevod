@@ -172,11 +172,13 @@ def list_kb(rows, kind, offset, total):
 
 
 # ======================= уведомления =======================
-async def send(chat_id, text, kb=None):
+async def send(chat_id, text, kb=None) -> bool:
     try:
         await bot.send_message(chat_id, text, reply_markup=kb)
+        return True
     except Exception as e:  # пользователь не запускал бота, заблокировал и т.п.
         logging.warning("Не удалось отправить %s: %s", chat_id, e)
+        return False
 
 
 async def notify(user_ids, text, tid=None, exclude=None):
@@ -213,6 +215,16 @@ async def start(m: Message, state: FSMContext):
         return
     await m.answer(f"Здравствуйте, {h(u['name'])}! Роль: {ROLE_NAMES[u['role']]}.",
                    reply_markup=menu_kb(u))
+
+
+@router.message(Command("newpass", "parol", "password"))
+async def cmd_newpass(m: Message, state: FSMContext):
+    """Новый пароль приложения прямо из бота: /newpass"""
+    await state.clear()
+    if not is_admin(me(m.from_user.id)):
+        return await m.answer("Эта команда только для НОЗИМа.")
+    await m.answer("Создать новый пароль приложения? Старый перестанет работать, все телефоны выйдут из приложения.",
+                   reply_markup=InlineKeyboardMarkup(inline_keyboard=[[ib("Да, создать", "app:newpwok"), ib("Нет", "app:no")]]))
 
 
 @router.message(Command("id"))

@@ -243,13 +243,19 @@ class Panel:
     async def recover(self, req):
         """«Забыли пароль?» — новый пароль может получить только НОЗИМ в своём Telegram."""
         now = time.time()
-        if now - _last_recover[0] > 600:
-            _last_recover[0] = now
-            await self.ctx.send(ADMIN_ID,
-                                f"🔑 Кто-то нажал «Забыли пароль?» в приложении (IP {_ip(req)}).\n"
-                                f"Если это вы — создайте новый пароль. Все телефоны выйдут из приложения.",
-                                self.ctx.newpw_kb())
-        return _json({"ok": True, "message": "Если вы НОЗИМ — откройте Telegram-бота: там кнопка «Создать новый пароль»."})
+        if now - _last_recover[0] < 60:
+            return _json({"ok": True, "message": "Запрос уже отправлен НОЗИМу в Telegram. Повторить можно через минуту."})
+        _last_recover[0] = now
+        sent = await self.ctx.send(ADMIN_ID,
+                                   f"🔑 В приложении нажали «Забыли пароль?» (IP {_ip(req)}).\n"
+                                   f"Если это вы — нажмите кнопку ниже. Все телефоны выйдут из приложения.\n"
+                                   f"(Новый пароль можно создать и командой /newpass)",
+                                   self.ctx.newpw_kb())
+        if not sent:
+            return _json({"ok": False, "message": "Бот не смог написать НОЗИМу. НОЗИМ: откройте Telegram-бота, "
+                                                  "нажмите /start, затем отправьте команду /newpass."})
+        return _json({"ok": True, "message": "НОЗИМу в Telegram отправлена кнопка «Создать новый пароль». "
+                                             "Нажмите её — бот пришлёт новый пароль."})
 
     async def logout(self, req):
         self.ctx.db.drop_session(req.cookies.get(COOKIE))

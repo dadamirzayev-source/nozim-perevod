@@ -185,10 +185,10 @@ class DB:
         return self.conn.execute(q + " ORDER BY role, name", args).fetchall()
 
     def creators(self):
-        """Все, кто может создавать переводы (НОЗИМ + отправители), включая бывших."""
+        """Все, кто может создавать переводы (НОЗИМ, отправители, раздатчики), включая бывших."""
         return self.conn.execute(
-            "SELECT * FROM users WHERE role IN (?,?) ORDER BY role, name",
-            (ROLE_ADMIN, ROLE_SENDER),
+            "SELECT * FROM users WHERE role IN (?,?,?) ORDER BY role, name",
+            (ROLE_ADMIN, ROLE_SENDER, ROLE_CASHIER),
         ).fetchall()
 
     def migrate_user_id(self, old_id: int, new_id: int):

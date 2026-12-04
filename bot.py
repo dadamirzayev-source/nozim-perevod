@@ -83,7 +83,7 @@ def menu_kb(u):
     elif r == ROLE_SENDER:
         rows = [[B_NEW, B_MINE], [B_PENDING, B_SEARCH], [B_REPORT, B_SETTLE_ME]]
     else:
-        rows = [[B_PENDING, B_SEARCH], [B_CASH]]
+        rows = [[B_NEW, B_PENDING], [B_MINE, B_SEARCH], [B_CASH, B_REPORT]]
     return ReplyKeyboardMarkup(
         keyboard=[[KeyboardButton(text=x) for x in row] for row in rows], resize_keyboard=True)
 
@@ -392,7 +392,7 @@ class Create(StatesGroup):
 async def new_transfer(m: Message, state: FSMContext):
     await state.clear()
     u = me(m.from_user.id)
-    if not u or u["role"] not in (ROLE_ADMIN, ROLE_SENDER):
+    if not u or u["role"] not in (ROLE_ADMIN, ROLE_SENDER, ROLE_CASHIER):
         return
     await state.set_state(Create.s_name)
     await m.answer("1/7. Имя <b>отправителя</b>:", reply_markup=input_kb())
@@ -1337,7 +1337,8 @@ def report_text(u, p):
     since = period_start(p)
     head = f"📊 <b>Отчёт: {PERIODS[p]}</b>\n\n"
     if not is_admin(u):
-        return head + block(h(u["name"]), db.stats(since, u["tg_id"])) + "\n\n" + settle_short(u["tg_id"], since)
+        txt = head + block(h(u["name"]), db.stats(since, u["tg_id"]))
+        return txt + ("\n\n" + settle_short(u["tg_id"], since) if u["role"] == ROLE_SENDER else "")
     parts = [head + cash_text(), "━━━ По создателям ━━━"]
     for cr in db.creators():
         s = db.stats(since, cr["tg_id"])
@@ -1360,7 +1361,7 @@ def report_kb():
 async def m_report(m: Message, state: FSMContext):
     await state.clear()
     u = me(m.from_user.id)
-    if not u or u["role"] not in (ROLE_ADMIN, ROLE_SENDER):
+    if not u or u["role"] not in (ROLE_ADMIN, ROLE_SENDER, ROLE_CASHIER):
         return
     await m.answer(report_text(u, "today"), reply_markup=report_kb())
 
@@ -1368,7 +1369,7 @@ async def m_report(m: Message, state: FSMContext):
 @router.callback_query(F.data.startswith("rep:"))
 async def cb_report(c: CallbackQuery):
     u = me(c.from_user.id)
-    if not u or u["role"] not in (ROLE_ADMIN, ROLE_SENDER):
+    if not u or u["role"] not in (ROLE_ADMIN, ROLE_SENDER, ROLE_CASHIER):
         return await c.answer()
     p = c.data[4:]
     if p == "csv":

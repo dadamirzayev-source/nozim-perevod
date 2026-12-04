@@ -191,6 +191,25 @@ class DB:
             (ROLE_ADMIN, ROLE_SENDER),
         ).fetchall()
 
+    def migrate_user_id(self, old_id: int, new_id: int):
+        """Перенос всей истории со старого Telegram ID на новый (НОЗИМ сменил аккаунт).
+        Старый аккаунт после этого не имеет доступа."""
+        if old_id == new_id:
+            return
+        cols = [("transfers", "creator_id"), ("transfers", "issued_by"), ("transfers", "received_by"),
+                ("comments", "author_id"), ("reminders", "user_id"), ("cash_ops", "user_id"),
+                ("audit", "user_id"), ("cash_requests", "created_by"), ("cash_requests", "decided_by"),
+                ("sender_payments", "created_by"), ("sender_payments", "decided_by"),
+                ("sender_payments", "sender_id")]
+        old_user = self.conn.execute("SELECT * FROM users WHERE tg_id=?", (old_id,)).fetchone()
+        for table, col in cols:
+            self.conn.execute(f"UPDATE {table} SET {col}=? WHERE {col}=?", (new_id, old_id))
+        if old_user:
+            self.conn.execute("DELETE FROM users WHERE tg_id=?", (new_id,))
+            self.conn.execute("UPDATE users SET tg_id=? WHERE tg_id=?", (new_id, old_id))
+        self.conn.commit()
+        self.log(new_id, "migrate_id", None, f"Telegram ID {old_id} → {new_id}: история перенесена, старый ID без доступа")
+
     # ---------- журнал ----------
     def log(self, user_id: int, action: str, transfer_id=None, details: str = ""):
         self.conn.execute(

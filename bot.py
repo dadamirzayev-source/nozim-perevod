@@ -1446,11 +1446,27 @@ async def main():
     global bot
     if not BOT_TOKEN or not ADMIN_ID:
         raise SystemExit("Заполните BOT_TOKEN и ADMIN_ID в файле .env")
+    old_admin = db.get_setting("admin_id")
+    if not old_admin:   # первая версия без этой настройки: старого админа ищем в базе
+        r = db.conn.execute("SELECT tg_id FROM users WHERE role=? AND tg_id!=? ORDER BY rowid LIMIT 1",
+                            (ROLE_ADMIN, ADMIN_ID)).fetchone()
+        old_admin = str(r["tg_id"]) if r else None
+    if old_admin and int(old_admin) != ADMIN_ID:
+        logging.warning("ADMIN_ID изменён: %s → %s, переношу историю", old_admin, ADMIN_ID)
+        db.migrate_user_id(int(old_admin), ADMIN_ID)
+        migrated_from = old_admin
+    else:
+        migrated_from = None
+    db.set_setting("admin_id", str(ADMIN_ID))
     db.upsert_user(ADMIN_ID, ADMIN_NAME, ROLE_ADMIN)
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher(storage=MemoryStorage())
     dp.include_router(router)
     asyncio.create_task(reminder_loop())
+    if migrated_from:
+        await send(ADMIN_ID, f"✅ Аккаунт {h(ADMIN_NAME)}а обновлён. Вся история перенесена на этот Telegram. "
+                             f"Старый аккаунт (ID {migrated_from}) больше не имеет доступа. Нажмите /start")
+        await journal(f"🔄 ID {h(ADMIN_NAME)}а изменён: {migrated_from} → {ADMIN_ID}")
     if PANEL_PASSWORD:
         import web  # веб-панель НОЗИМа (для APK)
         await web.start(sys.modules[__name__])

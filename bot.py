@@ -158,8 +158,14 @@ def card_kb(t, u):
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def list_line(t):
+    """Строка списка: номер, отправитель → получатель (телефон), сумма."""
+    return (f"{STATUS_ICON[t['status']]} <b>№{t['id']}</b> · <b>{money(t['amount_usd'], t['amount_uzs'])}</b>\n"
+            f"👤 {h(t['sender_name'])} → 🎯 {h(t['recipient_name'])}, {h(t['recipient_phone'])}")
+
+
 def list_kb(rows, kind, offset, total):
-    kb = [[ib(f"{STATUS_ICON[t['status']]} №{t['id']} · {t['recipient_name'][:18]} · "
+    kb = [[ib(f"{STATUS_ICON[t['status']]} №{t['id']} {t['sender_name'][:12]} → {t['recipient_name'][:12]} · "
               f"{money(t['amount_usd'], t['amount_uzs'])}", f"t:{t['id']}")] for t in rows]
     nav = []
     if offset > 0:
@@ -268,10 +274,12 @@ async def show_list(target, u, kind, offset=0, edit=False):
         text = f"{title}: пусто."
         kb = None
     else:
-        text = f"{title}: {total} шт. Нажмите на перевод, чтобы открыть."
+        text = f"<b>{title}: {total} шт.</b>"
         if kind == "p":
             p = db.stats(creator_id=u["tg_id"] if u["role"] == ROLE_SENDER else None)["pending"]
             text += f"\nОбщая сумма: <b>{money(p['usd'], p['uzs'])}</b>"
+        text += "\n\n" + "\n\n".join(list_line(t) for t in rows)
+        text += "\n\nНажмите на перевод ниже, чтобы открыть."
         kb = list_kb(rows, kind, offset, total)
     if edit:
         try:
@@ -872,7 +880,7 @@ async def search_q(m: Message, state: FSMContext):
     rows = db.search(m.text, creator_id=u["tg_id"] if u["role"] == ROLE_SENDER else None, limit=PAGE)
     await m.answer(f"Найдено: {len(rows)}", reply_markup=menu_kb(u))
     if rows:
-        await m.answer("Результаты:", reply_markup=list_kb(rows, "s", 0, len(rows)))
+        await m.answer("\n\n".join(list_line(t) for t in rows)[:3900], reply_markup=list_kb(rows, "s", 0, len(rows)))
 
 
 # ======================= касса =======================

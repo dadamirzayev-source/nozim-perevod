@@ -91,17 +91,17 @@ class PanelAPI:
         return d
 
     def create(self, data, check_file_id=None, check_result=None):
-        req = ["sender_name", "sender_phone", "recipient_name", "recipient_phone"]
+        req = ["sender_name", "recipient_name", "recipient_phone"]
         for k in req:
             if not str(data.get(k, "")).strip():
-                raise ApiError("Заполните все поля отправителя и получателя")
+                raise ApiError("Заполните имя отправителя, имя и телефон получателя")
         usd = parse_amount(str(data.get("amount_usd") or "0"))
         uzs = parse_amount(str(data.get("amount_uzs") or "0"))
         if usd is None or uzs is None:
             raise ApiError("Неверная сумма")
         if usd == 0 and uzs == 0:
             raise ApiError("Укажите сумму в USD или в сумах")
-        tid = self.db.create_transfer(self.actor, data["sender_name"].strip(), data["sender_phone"].strip(),
+        tid = self.db.create_transfer(self.actor, data["sender_name"].strip(), str(data.get("sender_phone") or "").strip(),
                                       check_file_id, usd, int(round(uzs)),
                                       data["recipient_name"].strip(), data["recipient_phone"].strip(),
                                       check_result=check_result)

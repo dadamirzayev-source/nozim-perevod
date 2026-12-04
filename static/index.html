@@ -387,7 +387,7 @@ async function openT(id) {
       <div style="font-size:22px;font-weight:700;margin-top:6px" class="num">${esc(t.amount_text)}</div></div>
     <div class="card kv">
       <div>Получатель</div><div><b>${esc(t.recipient_name)}</b><br><a href="tel:${esc(t.recipient_phone)}">${esc(t.recipient_phone)}</a></div>
-      <div>Отправитель</div><div>${esc(t.sender_name)}<br><a href="tel:${esc(t.sender_phone)}">${esc(t.sender_phone)}</a></div>
+      <div>Отправитель</div><div>${esc(t.sender_name)}${t.sender_phone?`<br><a href="tel:${esc(t.sender_phone)}">${esc(t.sender_phone)}</a>`:""}</div>
       <div>Создал</div><div>${esc(t.creator)}, ${dt(t.created_at)}</div>
       ${t.status==="issued"?`<div>Выдал</div><div>${esc(t.issued_by)}, ${dt(t.issued_at)}</div>`:""}
     </div>
@@ -443,7 +443,6 @@ async function newForm(v) {
   v.innerHTML = `<form class="card" id="nf">
     <b>👤 Отправитель</b>
     <label>Имя</label><input name="sender_name" required>
-    <label>Телефон</label><input name="sender_phone" type="tel" required>
     <label>Фото чека</label><input name="check" type="file" accept="image/*,application/pdf">
     <b style="display:block;margin-top:16px">💵 Сумма выдачи</b>
     <div class="grid2"><div><label>USD</label><input name="amount_usd" inputmode="decimal" placeholder="0"></div>

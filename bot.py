@@ -103,7 +103,7 @@ def card_text(t) -> str:
         f"🔐 Код: <b><code>{t['code']}</code></b>",
         f"💵 Сумма: <b>{money(t['amount_usd'], t['amount_uzs'])}</b>",
         "",
-        f"👤 Отправитель: {h(t['sender_name'])}, {h(t['sender_phone'])}",
+        f"👤 Отправитель: {h(t['sender_name'])}" + (f", {h(t['sender_phone'])}" if t["sender_phone"] else ""),
         f"🎯 Получатель: <b>{h(t['recipient_name'])}</b>, {h(t['recipient_phone'])}",
         "",
         f"✍️ Создал: {h(db.user_name(t['creator_id']))}, {local(t['created_at'])}",
@@ -387,14 +387,16 @@ async def new_transfer(m: Message, state: FSMContext):
     if not u or u["role"] not in (ROLE_ADMIN, ROLE_SENDER):
         return
     await state.set_state(Create.s_name)
-    await m.answer("1/8. Имя <b>отправителя</b>:", reply_markup=input_kb())
+    await m.answer("1/7. Имя <b>отправителя</b>:", reply_markup=input_kb())
 
 
 @router.message(Create.s_name, F.text)
 async def c_s_name(m: Message, state: FSMContext):
-    await state.update_data(sender_name=m.text.strip())
-    await state.set_state(Create.s_phone)
-    await m.answer("2/8. Телефон отправителя:")
+    # телефон отправителя не нужен — только имя
+    await state.update_data(sender_name=m.text.strip(), sender_phone="")
+    await state.set_state(Create.check)
+    await m.answer("2/7. Отправьте <b>фото чека</b> (или файл). Нет чека — нажмите «Пропустить».",
+                   reply_markup=input_kb(B_SKIP))
 
 
 @router.message(Create.s_phone, F.text)
@@ -421,7 +423,7 @@ async def c_check(m: Message, state: FSMContext):
         return
     await state.update_data(check_file_id=fid)
     await state.set_state(Create.usd)
-    await m.answer("4/8. Сумма выдачи в <b>USD</b> (если в долларах не выдаётся — 0):",
+    await m.answer("3/7. Сумма выдачи в <b>USD</b> (если в долларах не выдаётся — 0):",
                    reply_markup=input_kb("0"))
 
 
@@ -433,7 +435,7 @@ async def c_usd(m: Message, state: FSMContext):
         return
     await state.update_data(amount_usd=v)
     await state.set_state(Create.uzs)
-    await m.answer("5/8. Сумма выдачи в <b>сумах</b> (если нет — 0):", reply_markup=input_kb("0"))
+    await m.answer("4/7. Сумма выдачи в <b>сумах</b> (если нет — 0):", reply_markup=input_kb("0"))
 
 
 @router.message(Create.uzs, F.text)
@@ -448,21 +450,21 @@ async def c_uzs(m: Message, state: FSMContext):
         return
     await state.update_data(amount_uzs=int(round(v)))
     await state.set_state(Create.r_name)
-    await m.answer("6/8. Имя <b>получателя</b>:", reply_markup=input_kb())
+    await m.answer("5/7. Имя <b>получателя</b>:", reply_markup=input_kb())
 
 
 @router.message(Create.r_name, F.text)
 async def c_r_name(m: Message, state: FSMContext):
     await state.update_data(recipient_name=m.text.strip())
     await state.set_state(Create.r_phone)
-    await m.answer("7/8. Телефон получателя:")
+    await m.answer("6/7. Телефон получателя:")
 
 
 @router.message(Create.r_phone, F.text)
 async def c_r_phone(m: Message, state: FSMContext):
     await state.update_data(recipient_phone=m.text.strip())
     await state.set_state(Create.comment)
-    await m.answer("8/8. Комментарий к переводу (или «Пропустить»):", reply_markup=input_kb(B_SKIP))
+    await m.answer("7/7. Комментарий к переводу (или «Пропустить»):", reply_markup=input_kb(B_SKIP))
 
 
 @router.message(Create.comment, F.text)
@@ -479,7 +481,7 @@ async def c_comment(m: Message, state: FSMContext):
         pass
     text = (
         "Проверьте перевод:\n\n"
-        f"👤 Отправитель: {h(d['sender_name'])}, {h(d['sender_phone'])}\n"
+        f"👤 Отправитель: {h(d['sender_name'])}\n"
         f"💵 Сумма: <b>{money(d['amount_usd'], d['amount_uzs'])}</b>\n"
         f"🎯 Получатель: {h(d['recipient_name'])}, {h(d['recipient_phone'])}\n"
         + (f"💬 Комментарий: {h(d['comment'])}\n" if d["comment"] else "")

@@ -32,6 +32,7 @@ from db import (DB, EDITABLE_FIELDS, ROLE_ADMIN, ROLE_CASHIER, ROLE_SENDER,
 
 from common import *  # noqa: F401,F403  (настройки и форматирование)
 from common import export_csv
+import excel
 import checks
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -70,20 +71,21 @@ B_REPORT = "📊 Отчёт"
 B_USERS = "👥 Пользователи"
 B_SETTLE = "🤝 Расчёты"
 B_APP = "📱 Приложение"
+B_XLS = "📥 Выдачи в Excel"
 B_SETTLE_ME = "🤝 Расчёт с НОЗИМом"
 B_CANCEL = "🚫 Отмена"
 B_SKIP = "Пропустить"
-MENU_BUTTONS = {B_NEW, B_PENDING, B_ALL, B_MINE, B_SEARCH, B_CASH, B_REPORT, B_USERS, B_SETTLE, B_SETTLE_ME, B_APP}
+MENU_BUTTONS = {B_NEW, B_PENDING, B_ALL, B_MINE, B_SEARCH, B_CASH, B_REPORT, B_USERS, B_SETTLE, B_SETTLE_ME, B_APP, B_XLS}
 
 
 def menu_kb(u):
     r = u["role"]
     if r == ROLE_ADMIN:
-        rows = [[B_NEW, B_PENDING], [B_ALL, B_SEARCH], [B_CASH, B_REPORT], [B_SETTLE, B_USERS], [B_APP]]
+        rows = [[B_NEW, B_PENDING], [B_ALL, B_SEARCH], [B_CASH, B_REPORT], [B_SETTLE, B_XLS], [B_USERS, B_APP]]
     elif r == ROLE_SENDER:
         rows = [[B_NEW, B_MINE], [B_PENDING, B_SEARCH], [B_REPORT, B_SETTLE_ME]]
     else:
-        rows = [[B_NEW, B_PENDING], [B_MINE, B_SEARCH], [B_CASH, B_REPORT]]
+        rows = [[B_NEW, B_PENDING], [B_MINE, B_SEARCH], [B_CASH, B_REPORT], [B_XLS]]
     return ReplyKeyboardMarkup(
         keyboard=[[KeyboardButton(text=x) for x in row] for row in rows], resize_keyboard=True)
 
@@ -1311,6 +1313,55 @@ async def cb_app(c: CallbackQuery):
     await c.answer()
 
 
+# ======================= выдачи в Excel =======================
+XLS_PERIODS = {"today": "Сегодня", "yday": "Вчера", "7": "7 дней"}
+
+
+def xls_range(p):
+    now = datetime.now(TZ)
+    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    if p == "today":
+        a, z = today, now + timedelta(minutes=1)
+    elif p == "yday":
+        a, z = today - timedelta(days=1), today
+    else:
+        a, z = today - timedelta(days=6), now + timedelta(minutes=1)
+    return a, z
+
+
+async def m_xls(m: Message, state: FSMContext):
+    await state.clear()
+    u = me(m.from_user.id)
+    if not u or u["role"] not in (ROLE_ADMIN, ROLE_CASHIER):
+        return
+    who = "все выдачи" if is_admin(u) else "ваши выдачи"
+    await m.answer(f"📥 Отчёт «Выданные деньги» в Excel ({who}). За какой период?",
+                   reply_markup=InlineKeyboardMarkup(inline_keyboard=[[ib(v, f"xls:{k}") for k, v in XLS_PERIODS.items()]]))
+
+
+@router.callback_query(F.data.startswith("xls:"))
+async def cb_xls(c: CallbackQuery):
+    u = me(c.from_user.id)
+    if not u or u["role"] not in (ROLE_ADMIN, ROLE_CASHIER):
+        return await c.answer("Нет доступа")
+    p = c.data[4:]
+    if p not in XLS_PERIODS:
+        return await c.answer()
+    a, z = xls_range(p)
+    rows = db.issued_between(a.astimezone(timezone.utc), z.astimezone(timezone.utc),
+                             None if is_admin(u) else u["tg_id"])
+    end_show = min(z, datetime.now(TZ))
+    period_text = (f"Период: {XLS_PERIODS[p]} — с {a:%d.%m.%Y %H:%M} по {end_show:%d.%m.%Y %H:%M}"
+                   + ("" if is_admin(u) else f" · выдал: {u['name']}"))
+    data = excel.issued_report(db, rows, "Выданные деньги", period_text, local)
+    usd = sum(t["amount_usd"] or 0 for t in rows)
+    uzs = sum(t["amount_uzs"] or 0 for t in rows)
+    fname = f"vydano_{p}_{a:%Y-%m-%d}.xlsx"
+    await c.message.answer_document(BufferedInputFile(data, filename=fname),
+                                    caption=f"📥 Выдано · {XLS_PERIODS[p]}: {len(rows)} шт · {money(usd, uzs)}")
+    await c.answer()
+
+
 # ======================= отчёты =======================
 PERIODS = {"today": "Сегодня", "7": "7 дней", "30": "30 дней", "all": "Всё время"}
 
@@ -1460,7 +1511,7 @@ async def fallback(m: Message, state: FSMContext):
 MENU_FUNCS.update({
     B_NEW: new_transfer, B_PENDING: m_pending, B_ALL: m_all, B_MINE: m_mine,
     B_SEARCH: m_search, B_CASH: m_cash, B_REPORT: m_report, B_USERS: m_users,
-    B_SETTLE: m_settle, B_SETTLE_ME: m_settle, B_APP: m_app,
+    B_SETTLE: m_settle, B_SETTLE_ME: m_settle, B_APP: m_app, B_XLS: m_xls,
 })
 
 

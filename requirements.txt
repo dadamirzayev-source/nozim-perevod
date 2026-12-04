@@ -1,3 +1,4 @@
 aiogram>=3.7,<4
 Pillow>=10
 cryptography>=41
+openpyxl>=3.1

@@ -815,6 +815,15 @@ class DB:
             "cancelled": agg("status=? AND created_at>=?", (ST_CANCELLED, since)),
         }
 
+    def issued_between(self, start_utc, end_utc, issued_by=None):
+        """Выданные переводы за период (по времени выдачи)."""
+        q = "SELECT * FROM transfers WHERE status=? AND issued_at>=? AND issued_at<?"
+        a = [ST_ISSUED, iso(start_utc), iso(end_utc)]
+        if issued_by:
+            q += " AND issued_by=?"
+            a.append(issued_by)
+        return self.conn.execute(q + " ORDER BY issued_at", a).fetchall()
+
     def all_transfers(self, creator_id=None):
         q = "SELECT * FROM transfers"
         args = []

@@ -71,7 +71,7 @@ class PanelAPI:
             total = len(rows)
         else:
             st = None if status in (None, "", "all") else status
-            rows = self.db.list_transfers(st, creator, limit, int(offset))
+            rows = self.db.list_transfers(st, creator, limit, int(offset), oldest_first=(st == ST_PENDING))
             total = self.db.count_transfers(st, creator)
         return {"items": [self._row(r) for r in rows], "total": total}
 

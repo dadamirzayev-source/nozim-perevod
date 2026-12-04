@@ -257,7 +257,7 @@ async def menu_dispatch(m: Message, state: FSMContext):
 async def show_list(target, u, kind, offset=0, edit=False):
     if kind == "p":
         creator = u["tg_id"] if u["role"] == ROLE_SENDER else None
-        rows = db.list_transfers(ST_PENDING, creator, PAGE, offset)
+        rows = db.list_transfers(ST_PENDING, creator, PAGE, offset, oldest_first=True)  # новые — внизу
         total = db.count_transfers(ST_PENDING, creator)
         title = "⏳ Невыданные переводы" + (" (ваши)" if creator else "")
     elif kind == "m":

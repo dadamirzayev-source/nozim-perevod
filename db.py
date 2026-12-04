@@ -290,7 +290,7 @@ class DB:
     def get_transfer(self, tid: int):
         return self.conn.execute("SELECT * FROM transfers WHERE id=?", (tid,)).fetchone()
 
-    def list_transfers(self, status=None, creator_id=None, limit=20, offset=0):
+    def list_transfers(self, status=None, creator_id=None, limit=20, offset=0, oldest_first=False):
         q = "SELECT * FROM transfers WHERE 1=1"
         args = []
         if status:
@@ -299,7 +299,7 @@ class DB:
         if creator_id:
             q += " AND creator_id=?"
             args.append(creator_id)
-        q += " ORDER BY id DESC LIMIT ? OFFSET ?"
+        q += f" ORDER BY id {'ASC' if oldest_first else 'DESC'} LIMIT ? OFFSET ?"
         args += [limit, offset]
         return self.conn.execute(q, args).fetchall()
 

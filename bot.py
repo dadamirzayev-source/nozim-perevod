@@ -891,6 +891,11 @@ class Cash(StatesGroup):
     note = State()
 
 
+def _uzs_tail(v):
+    """Сумы показываем только если остались старые данные в сумах (касса теперь в долларах)."""
+    return f" | {num(v)} сум" if abs(v or 0) > 1e-9 else ""
+
+
 def cash_text():
     bal = db.balance()
     pend = db.stats()["pending"]
@@ -900,11 +905,11 @@ def cash_text():
     warn = ""
     if rest_usd < 0 or rest_uzs < 0:
         warn = "\n⚠️ <b>Денег в кассе не хватит на все невыданные переводы!</b>"
-    wait = (f"\n⏳ Ждут подтверждения: {pc['n']} шт ({'+' if pc['USD'] >= 0 else ''}${num(pc['USD'])} | "
-            f"{'+' if pc['UZS'] >= 0 else ''}{num(pc['UZS'])} сум) — в остаток ещё не входят") if pc["n"] else ""
-    return (f"💰 <b>Касса раздатчика</b>\n\nОстаток: <b>${num(bal['USD'])}</b> | <b>{num(bal['UZS'])} сум</b>{wait}\n"
+    wait = (f"\n⏳ Ждут подтверждения: {pc['n']} шт ({'+' if pc['USD'] >= 0 else ''}${num(pc['USD'])}"
+            f"{_uzs_tail(pc['UZS'])}) — в остаток ещё не входят") if pc["n"] else ""
+    return (f"💰 <b>Касса раздатчика</b>\n\nОстаток: <b>${num(bal['USD'])}</b>{_uzs_tail(bal['UZS'])}{wait}\n"
             f"Не выдано переводов: {pend['n']} шт · {money(pend['usd'], pend['uzs'])}\n"
-            f"Останется после выдачи всех: ${num(rest_usd)} | {num(rest_uzs)} сум{warn}")
+            f"Останется после выдачи всех: ${num(rest_usd)}{_uzs_tail(rest_uzs)}{warn}")
 
 
 def _amt(cur, v):
@@ -929,11 +934,9 @@ async def m_cash(m: Message, state: FSMContext):
     if not u or u["role"] not in (ROLE_ADMIN, ROLE_CASHIER):
         return
     if is_admin(u):
-        rows = [[ib("➕ Дать раздатчику USD", "cash:dep:USD"), ib("➕ Дать сум", "cash:dep:UZS")],
-                [ib("➖ Забрать USD", "cash:wd:USD"), ib("➖ Забрать сум", "cash:wd:UZS")]]
+        rows = [[ib("➕ Дать раздатчику $", "cash:dep:USD"), ib("➖ Забрать $", "cash:wd:USD")]]
     else:
-        rows = [[ib("➕ Внести в кассу USD", "cash:dep:USD"), ib("➕ Внести сум", "cash:dep:UZS")],
-                [ib("➖ Сдать НОЗИМу USD", "cash:wd:USD"), ib("➖ Сдать сум", "cash:wd:UZS")]]
+        rows = [[ib("➕ Внести в кассу $", "cash:dep:USD"), ib("➖ Сдать НОЗИМу $", "cash:wd:USD")]]
     rows.append([ib("⏳ Ждут подтверждения", "cash:wait:-"), ib("📜 История", "cash:hist:-")])
     await m.answer(cash_text() + "\n\nℹ️ Любой приход или расход вступает в силу только после "
                    "подтверждения второй стороной.", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
@@ -1045,7 +1048,7 @@ class Pay(StatesGroup):
 
 
 def _m2(d):
-    return f"${num(d['USD'])} | {num(d['UZS'])} сум"
+    return f"${num(d['USD'])}{_uzs_tail(d['UZS'])}"
 
 
 def settle_short(sid, since=None):
@@ -1083,7 +1086,7 @@ def pay_text(p):
 def settle_kb(sid, u):
     rows = []
     if not is_admin(u):
-        rows.append([ib(f"➕ Отдал {ADMIN_NAME}у USD", f"st:pay:{sid}:USD"), ib("➕ Отдал сум", f"st:pay:{sid}:UZS")])
+        rows.append([ib(f"➕ Отдал {ADMIN_NAME}у $", f"st:pay:{sid}:USD")])
     rows.append([ib("⏳ Ждут подтверждения", f"st:wait:{sid}"), ib("📜 Платежи", f"st:hist:{sid}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -1103,7 +1106,7 @@ async def m_settle(m: Message, state: FSMContext):
     rows = []
     for s_ in senders:
         d = db.settlement(s_["tg_id"])["debt"]
-        rows.append([ib(f"{s_['name']} · долг ${num(d['USD'])} | {num(d['UZS'])} сум", f"st:open:{s_['tg_id']}")])
+        rows.append([ib(f"{s_['name']} · долг ${num(d['USD'])}{_uzs_tail(d['UZS'])}", f"st:open:{s_['tg_id']}")])
     await m.answer("🤝 <b>Расчёты с отправителями</b>\nВыберите отправителя:",
                    reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 

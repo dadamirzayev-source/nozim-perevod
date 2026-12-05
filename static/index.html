@@ -297,11 +297,9 @@ function statBlock(s) {
 function cashKpis(c) {
   const short = c.rest_usd < 0 || c.rest_uzs < 0;
   return `<div class="kpis">
-    <div class="kpi dark"><div class="l">Касса USD</div><div class="v">${usd(c.usd)}</div></div>
-    <div class="kpi dark"><div class="l">Касса сум</div><div class="v">${n(c.uzs)}</div></div>
-    <div class="kpi span"><div class="l">Не выдано: ${c.pending.n} шт</div><div class="v">${money(c.pending.usd, c.pending.uzs)}</div></div>
-    <div class="kpi"><div class="l">Останется USD</div><div class="v ${c.rest_usd<0?"neg":""}">${usd(c.rest_usd)}</div></div>
-    <div class="kpi"><div class="l">Останется сум</div><div class="v ${c.rest_uzs<0?"neg":""}">${n(c.rest_uzs)}</div></div>
+    <div class="kpi dark span"><div class="l">Касса раздатчика</div><div class="v">${usd(c.usd)}${c.uzs ? ` <span style="font-size:14px;opacity:.7">+ ${uzs(c.uzs)}</span>` : ""}</div></div>
+    <div class="kpi"><div class="l">Не выдано: ${c.pending.n} шт</div><div class="v">${money(c.pending.usd, c.pending.uzs)}</div></div>
+    <div class="kpi"><div class="l">Останется после выдачи</div><div class="v ${c.rest_usd<0?"neg":""}">${usd(c.rest_usd)}</div></div>
   </div>${short ? `<div class="alert">⚠️ Денег в кассе не хватит на все невыданные переводы</div>` : ""}`;
 }
 async function home(v) {
@@ -318,9 +316,9 @@ async function home(v) {
     r.creators.map(c => `<div class="card"><div class="row"><b>👤 ${esc(c.name)}</b><span class="sp"></span><span class="muted small">${esc(c.role)}</span></div>${statBlock(c)}
       ${c.settle ? `<div class="small muted" style="margin-top:10px">🤝 Расчёт с вами (за всё время)</div><table>
         <tr><td>Создал переводов</td><td class="r num">${c.settle.created_total.n} шт · ${money(c.settle.created_total.usd, c.settle.created_total.uzs)}</td></tr>
-        <tr><td>Отдал вам (подтверждено)</td><td class="r num">${usd(c.settle.paid_total.USD)} · ${uzs(c.settle.paid_total.UZS)}</td></tr>
-        ${c.settle.waiting.n?`<tr><td class="small muted">⏳ ждут вашего подтверждения</td><td class="r num small muted">${usd(c.settle.waiting.USD)} · ${uzs(c.settle.waiting.UZS)}</td></tr>`:""}
-        <tr><td><b>Долг перед вами</b></td><td class="r num"><b class="${c.settle.debt.USD>0||c.settle.debt.UZS>0?"neg":""}">${usd(c.settle.debt.USD)} · ${uzs(c.settle.debt.UZS)}</b></td></tr></table>` : ""}
+        <tr><td>Отдал вам (подтверждено)</td><td class="r num">${usd(c.settle.paid_total.USD)}${c.settle.paid_total.UZS ? " · " + uzs(c.settle.paid_total.UZS) : ""}</td></tr>
+        ${c.settle.waiting.n?`<tr><td class="small muted">⏳ ждут вашего подтверждения</td><td class="r num small muted">${usd(c.settle.waiting.USD)}${c.settle.waiting.UZS ? " · " + uzs(c.settle.waiting.UZS) : ""}</td></tr>`:""}
+        <tr><td><b>Долг перед вами</b></td><td class="r num"><b class="${c.settle.debt.USD>0||c.settle.debt.UZS>0?"neg":""}">${usd(c.settle.debt.USD)}${c.settle.debt.UZS ? " · " + uzs(c.settle.debt.UZS) : ""}</b></td></tr></table>` : ""}
       <button class="btn ghost small" onclick="S.creator='${c.id}';S.status='all';go('list')">Переводы →</button></div>`).join("") +
     `<div class="card"><b>Σ Итого</b>${statBlock(r.total)}</div>
      <a class="btn sec" style="display:block;text-align:center;text-decoration:none" href="/api/export.csv">📥 Выгрузить всё в Excel (CSV)</a>`;
@@ -495,8 +493,8 @@ async function cash(v) {
   v.innerHTML = cashKpis(c) + `<div class="card"><b>Операция</b>
     <div class="muted small">Сумма попадёт в кассу только после подтверждения раздатчиком.</div>
     <div class="grid2"><div><label>Тип</label><select id="ck"><option value="deposit">➕ Дать раздатчику</option><option value="withdraw">➖ Забрать из кассы</option></select></div>
-    <div><label>Валюта</label><select id="cc"><option value="USD">USD</option><option value="UZS">Сум</option></select></div></div>
-    <label>Сумма</label><input id="ca" inputmode="decimal">
+    <input type="hidden" id="cc" value="USD"></div>
+    <label>Сумма в долларах</label><input id="ca" inputmode="decimal">
     <label>Комментарий</label><input id="cn" placeholder="например: депозит на неделю">
     <button class="btn" id="cgo" style="width:100%;margin-top:12px">Отправить на подтверждение</button></div>
     ${c.requests.length ? `<div class="h2">⏳ Ждут подтверждения</div>` + c.requests.map(r => `<div class="card">

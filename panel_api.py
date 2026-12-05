@@ -99,8 +99,9 @@ class PanelAPI:
         uzs = parse_amount(str(data.get("amount_uzs") or "0"))
         if usd is None or uzs is None:
             raise ApiError("Неверная сумма")
-        if usd == 0 and uzs == 0:
-            raise ApiError("Укажите сумму в USD или в сумах")
+        if not usd:
+            raise ApiError("Укажите сумму в долларах (USD)")
+        uzs = 0  # переводы только в долларах
         tid = self.db.create_transfer(self.actor, data["sender_name"].strip(), str(data.get("sender_phone") or "").strip(),
                                       check_file_id, usd, int(round(uzs)),
                                       data["recipient_name"].strip(), data["recipient_phone"].strip(),

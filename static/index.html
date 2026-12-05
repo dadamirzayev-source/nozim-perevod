@@ -445,8 +445,7 @@ async function newForm(v) {
     <label>Имя</label><input name="sender_name" required>
     <label>Фото чека</label><input name="check" type="file" accept="image/*,application/pdf">
     <b style="display:block;margin-top:16px">💵 Сумма выдачи</b>
-    <div class="grid2"><div><label>USD</label><input name="amount_usd" inputmode="decimal" placeholder="0"></div>
-    <div><label>Сум</label><input name="amount_uzs" inputmode="numeric" placeholder="0"></div></div>
+    <label>Сумма в долларах (USD)</label><input name="amount_usd" inputmode="decimal" placeholder="например 500" required>
     <b style="display:block;margin-top:16px">🎯 Получатель</b>
     <label>Имя</label><input name="recipient_name" required>
     <label>Телефон</label><input name="recipient_phone" type="tel" required>

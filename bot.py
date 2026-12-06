@@ -610,9 +610,13 @@ async def cb_issue_ok(c: CallbackQuery):
         return await c.answer(("⚠️ " + err)[:190], show_alert=True)
     await c.message.edit_text(card_text(t), reply_markup=card_kb(t, u))
     bal = db.balance()
-    msg = f"✅ Выдан {short(t)}\nВыдал: {h(u['name'])}"
-    msg += (f"\nОстаток в кассе: <b>{money(bal['USD'], bal['UZS'])}</b>" if from_cash
-            else "\n(выдан лично, касса не менялась)")
+    pend = db.stats()["pending"]
+    rest = bal["USD"] - pend["usd"]          # что останется, когда выдадут все созданные переводы
+    msg = f"✅ Выдан {short(t)}\nВыдал: {h(u['name'])}" + ("" if from_cash else " (лично, касса не менялась)")
+    msg += (f"\n\n💰 Останется в кассе после выдачи всех переводов: <b>${num(rest)}</b>"
+            f"\n⏳ Ещё не выдано: {pend['n']} шт · ${num(pend['usd'])}")
+    if rest < 0:
+        msg += f"\n⚠️ <b>Не хватает ${num(-rest)} — пополните кассу раздатчика.</b>"
     await notify([ADMIN_ID, t["creator_id"]], msg, tid, exclude=u["tg_id"])
     await journal(msg)
     await c.answer("✅ Выдано", show_alert=True)

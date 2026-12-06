@@ -60,6 +60,15 @@ def is_admin(u) -> bool:
     return bool(u) and u["role"] == ROLE_ADMIN
 
 
+def can_edit(u, t) -> bool:
+    """Изменять перевод: НОЗИМ — любой невыданный; раздатчик — только СВОЙ и ещё НЕ выданный."""
+    if not u or not t or t["status"] == ST_ISSUED:
+        return False
+    if is_admin(u):
+        return True
+    return u["role"] == ROLE_CASHIER and t["creator_id"] == u["tg_id"] and t["status"] == ST_PENDING
+
+
 # ======================= клавиатуры =======================
 B_NEW = "➕ Новый перевод"
 B_PENDING = "⏳ Невыданные"
@@ -147,6 +156,8 @@ def card_kb(t, u):
     if t["check_file_id"]:
         second.append(ib("🧾 Чек", f"chk:{tid}"))
     rows.append(second)
+    if not is_admin(u) and can_edit(u, t):
+        rows.append([ib("✏️ Изменить мой перевод", f"edit:{tid}")])
     if is_admin(u):
         if st == ST_ISSUED:
             rows.append([ib("📜 История", f"hist:{tid}")])
@@ -724,13 +735,19 @@ class Edit(StatesGroup):
 @router.callback_query(F.data.startswith("edit:"))
 async def cb_edit(c: CallbackQuery):
     u, t = me(c.from_user.id), db.get_transfer(int(c.data[5:]))
-    if not is_admin(u) or not t:
-        return await c.answer("Только для админа")
+    if not t:
+        return await c.answer("Перевод не найден")
     if t["status"] == ST_ISSUED:
         return await c.answer("🔒 Перевод выдан — изменять нельзя", show_alert=True)
+    if not can_edit(u, t):
+        return await c.answer("Изменять можно только свой невыданный перевод", show_alert=True)
     tid = t["id"]
-    rows = [[ib(label, f"ef:{tid}:{f}")] for f, label in EDITABLE_FIELDS.items()]
-    rows.append([ib("🧾 Заменить чек", f"ef:{tid}:check"), ib("🔐 Новый код", f"ef:{tid}:code")])
+    fields = {f: l for f, l in EDITABLE_FIELDS.items() if f != "amount_uzs"}   # переводы только в долларах
+    rows = [[ib(label, f"ef:{tid}:{f}")] for f, label in fields.items()]
+    extra = [ib("🧾 Заменить чек", f"ef:{tid}:check")]
+    if is_admin(u):
+        extra.append(ib("🔐 Новый код", f"ef:{tid}:code"))
+    rows.append(extra)
     rows.append([ib("⬅️ Назад", f"tb:{tid}")])
     await c.message.edit_text(f"Что изменить в переводе №{tid}?",
                               reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
@@ -740,12 +757,13 @@ async def cb_edit(c: CallbackQuery):
 @router.callback_query(F.data.startswith("ef:"))
 async def cb_edit_field(c: CallbackQuery, state: FSMContext):
     u = me(c.from_user.id)
-    if not is_admin(u):
-        return await c.answer("Только для админа")
     _, tid, field = c.data.split(":")
     tid = int(tid)
-    if db.get_transfer(tid)["status"] == ST_ISSUED:
+    t = db.get_transfer(tid)
+    if t and t["status"] == ST_ISSUED:
         return await c.answer("🔒 Перевод выдан — изменять нельзя", show_alert=True)
+    if not can_edit(u, t) or (field == "code" and not is_admin(u)) or field == "amount_uzs":
+        return await c.answer("Нет прав на это изменение", show_alert=True)
     if field == "code":
         code = db.regenerate_code(tid, u["tg_id"])
         await c.message.answer(f"🔐 Новый код для №{tid}: <b><code>{code}</code></b>")
@@ -765,9 +783,13 @@ async def edit_value(m: Message, state: FSMContext):
     u = me(m.from_user.id)
     d = await state.get_data()
     tid, field = d["tid"], d["field"]
-    if db.get_transfer(tid)["status"] == ST_ISSUED:
+    t_now = db.get_transfer(tid)
+    if not t_now or t_now["status"] == ST_ISSUED:
         await state.clear()
         return await m.answer("🔒 Перевод выдан — изменять нельзя.", reply_markup=menu_kb(u))
+    if not can_edit(u, t_now):
+        await state.clear()
+        return await m.answer("Нет прав на изменение этого перевода.", reply_markup=menu_kb(u))
     if field == "check":
         fid = file_id_of(m)
         if not fid:
@@ -797,7 +819,11 @@ async def edit_value(m: Message, state: FSMContext):
     await m.answer("✏️ Изменено.", reply_markup=menu_kb(u))
     t = db.get_transfer(tid)
     await m.answer(card_text(t), reply_markup=card_kb(t, u))
-    await journal(f"✏️ {h(u['name'])} изменил перевод №{tid}")
+    label = "чек" if field == "check_file_id" else EDITABLE_FIELDS.get(field, field)
+    shown = "новое фото" if field == "check_file_id" else (money(value, 0) if field == "amount_usd" else h(str(value)))
+    if not is_admin(u):
+        await notify([ADMIN_ID], f"✏️ {h(u['name'])} изменил свой перевод №{tid}: {label} → {shown}", tid)
+    await journal(f"✏️ {h(u['name'])} изменил перевод №{tid}: {label} → {shown}")
 
 
 def confirm_kb(action, tid):

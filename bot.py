@@ -173,7 +173,8 @@ def card_kb(t, u):
 
 def list_line(t):
     """Строка списка: номер, отправитель → получатель (телефон), сумма."""
-    return (f"{STATUS_ICON[t['status']]} <b>№{t['id']}</b> · <b>{money(t['amount_usd'], t['amount_uzs'])}</b>\n"
+    return (f"{STATUS_ICON[t['status']]} <b>№{t['id']}</b> · <b>{money(t['amount_usd'], t['amount_uzs'])}</b>"
+            f" · 🔐 <b>*{t['code']}*</b>\n"
             f"👤 {h(t['sender_name'])} → 🎯 {h(t['recipient_name'])}, {h(t['recipient_phone'])}")
 
 

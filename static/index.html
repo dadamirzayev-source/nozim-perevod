@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#0f3d3e">
+<meta name="theme-color" content="#0d0f12">
 <title>НОЗИМ · Переводы</title>
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="icon" href="/static/icons/icon-192.png">
@@ -97,6 +97,37 @@ td.r,th.r{text-align:right}
 .pin .link{background:none;border:0;color:rgba(255,255,255,.7);font-size:13px;margin-top:10px;text-decoration:underline}
 .empty{text-align:center;color:var(--muted);padding:30px 0}
 .pos{color:var(--ok)} .neg{color:var(--bad)}
+/* ===== Оформление: Тёмный премиум (чёрный + золото) ===== */
+:root{--bg:#0d0f12;--card:#171a1f;--ink:#f2efe8;--muted:#8d9299;--line:#262a31;--brand:#d4af37;--brand2:#b8932a;--gold:#d4af37;
+--ok:#3ecf8e;--okbg:rgba(62,207,142,.12);--warn:#f5c451;--warnbg:rgba(245,196,81,.12);--bad:#ff6b6b;--badbg:rgba(255,107,107,.12);--sh:0 1px 0 rgba(255,255,255,.04) inset,0 8px 24px rgba(0,0,0,.35);--r:18px}
+html,body{background:radial-gradient(1200px 600px at 50% -200px,#1f232b,#0d0f12)}
+header{background:transparent;color:var(--ink);border-bottom:1px solid var(--line);backdrop-filter:blur(12px)}
+header h1{font-weight:700;letter-spacing:.5px}header h1::before{content:"◆ ";color:var(--gold)}
+nav{background:rgba(23,26,31,.92);border-top:1px solid var(--line);backdrop-filter:blur(14px)}
+nav button{color:var(--muted)}nav button.on{color:var(--gold)}
+nav button.plus .i{background:linear-gradient(135deg,#f0d27a,#b8932a);color:#111;box-shadow:0 6px 18px rgba(212,175,55,.35)}
+.kpi.dark{background:linear-gradient(135deg,#2a2410,#171a1f 60%);border:1px solid rgba(212,175,55,.35);color:var(--ink)}
+.kpi.dark .v{color:var(--gold);font-size:30px}
+.kpi,.card,.tr{border:1px solid var(--line)}
+.btn{background:linear-gradient(135deg,#f0d27a,#c9a227);color:#111}.btn.sec{background:#232730;color:var(--ink)}
+.btn.ok{background:linear-gradient(135deg,#4ee0a0,#22a36b);color:#07130d}.btn.ghost{background:none;color:var(--gold)}
+.chip{background:#171a1f;border-color:var(--line);color:var(--ink)}.chip.on{background:var(--gold);border-color:var(--gold);color:#111}
+.search,input,select,textarea{background:#12151a;border-color:var(--line);color:var(--ink)}
+.code{color:var(--gold)}.sheet .in,.sheet .bar{background:#0d0f12}
+.pin,.login{background:radial-gradient(800px 500px at 50% 0,#2a2410,#0d0f12)}
+.tr{background:var(--card)}.tr .amt{color:var(--gold)}a{color:#9fc3ff}
+.kv div:nth-child(odd){color:var(--muted)}
+
+.login .card{background:var(--card);border:1px solid rgba(212,175,55,.3)}
+.login h2{color:var(--gold)}
+.alert{border:1px solid rgba(255,107,107,.35)}
+.toast{background:#232730;border:1px solid var(--line)}
+td,th{border-bottom-color:var(--line)}
+.hist{border-bottom-color:var(--line)}
+.cm{border-left-color:var(--gold)}
+.pad button{background:rgba(255,255,255,.08)}
+.pin .dots i.f{background:var(--gold);border-color:var(--gold)}
+select option{background:#171a1f;color:var(--ink)}
 </style>
 </head>
 <body>
@@ -240,7 +271,7 @@ function showPin(mode) {
     <h2 id="pt"></h2><div class="dots" id="pd"></div><div class="msg" id="pm"></div>
     <div class="pad">${[1,2,3,4,5,6,7,8,9].map(d => `<button data-d="${d}">${d}</button>`).join("")}
       <button class="t" data-x="del">⌫</button><button data-d="0">0</button><button class="t" data-x="ok">OK</button></div>
-    ${mode === "unlock" && BIO ? `<button class="btn" id="pbio" style="background:var(--gold);color:var(--brand);margin-top:6px">👆 Войти по отпечатку</button>` : ""}
+    ${mode === "unlock" && BIO ? `<button class="btn" id="pbio" style="color:#111;margin-top:6px;min-width:240px">👆 Войти по отпечатку</button>` : ""}
     <button class="link" id="pout">Выйти и войти по паролю</button></div>`;
   const draw = () => { $("#pt").textContent = titles[mode]; $("#pd").innerHTML = Array.from({length: Math.max(4, v.length)}, (_, i) => `<i class="${i < v.length ? "f" : ""}"></i>`).join(""); };
   const msg = t => { $("#pm").textContent = t || ""; };

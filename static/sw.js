@@ -1,6 +1,6 @@
 // Простой service worker: нужен, чтобы панель устанавливалась как приложение (APK).
 // Данные (/api/...) никогда не кэшируются — всегда свежие с сервера.
-const CACHE = "nozim-v2";
+const CACHE = "nozim-v3";
 const SHELL = ["/", "/manifest.webmanifest", "/static/icons/icon-192.png", "/static/icons/icon-512.png"];
 
 self.addEventListener("install", e => {
